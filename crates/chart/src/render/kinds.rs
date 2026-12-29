@@ -5,7 +5,7 @@ use super::legend::{cat_label, pareto_line_color, point_color};
 use super::lines::decimate;
 use super::{
     AXIS, Chart, ChartData, Ctx, DOWN, Fmt, GRID, HAlign, LABEL_SIZE, MAX_LABELS, MAX_LINE_PTS, MAX_MARKERS, MAX_SERIES, MAX_WEDGES, Prim,
-    QuartileMethod, Rgba, STOCK, Scale, SeriesData, TAU, TEXT, UP, VAlign, WHITE, clean, nice_scale,
+    QuartileMethod, Rgba, STOCK, Scale, SeriesData, TAU, TEXT, UP, VAlign, WHITE, axis_scale, clean,
 };
 
 // ---------------------------------------------------------------- per-pixel merging
@@ -169,9 +169,9 @@ pub(super) fn histogram(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
     let Some((labels, counts)) = histogram_bins(&vals, &f) else { return };
     let bins = counts.len();
     let maxc = counts.iter().copied().max().unwrap_or(0) as f64;
-    let ys = nice_scale(0.0, maxc, true);
+    let ys = axis_scale(0.0, maxc, Some(1.0), true, &chart.y_axis);
     let fc = Fmt::new("General");
-    let plot = frame(ctx, area, CatAxis::Labels(Labels::List(&labels), &[]), &ValAxis { scale: ys, fmt: &fc }, None, false, chart.gridlines);
+    let plot = frame(ctx, area, CatAxis::Labels(Labels::List(&labels), &[], false), &ValAxis { scale: ys, fmt: &fc }, None, false, chart.gridlines);
     if !plot.ok() {
         return;
     }
@@ -236,16 +236,16 @@ pub(super) fn pareto(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
     }
     let hi = vals.iter().copied().fold(0.0f64, f64::max);
     let lo = vals.iter().copied().fold(0.0f64, f64::min);
-    let ys = nice_scale(lo, hi, true);
+    let ys = axis_scale(lo, hi, None, true, &chart.y_axis);
     let pct = Fmt::new("0%");
     let value_fmt = if binned { Fmt::new("General") } else { Fmt::new(&s.number_format) };
     // A cumulative percentage axis is fixed at 0–100%: Excel shows it that way, and the line
     // below maps each cumulative share straight onto the plot height.
-    let ys2 = Scale { min: 0.0, max: 1.0, step: 0.2 };
+    let ys2 = Scale { min: 0.0, max: 1.0, step: 0.2, ..Scale::default() };
     let plot = frame(
         ctx,
         area,
-        CatAxis::Labels(Labels::List(&labels), &[]),
+        CatAxis::Labels(Labels::List(&labels), &[], false),
         &ValAxis { scale: ys, fmt: &value_fmt },
         Some(&ValAxis { scale: ys2, fmt: &pct }),
         false,
@@ -325,9 +325,9 @@ pub(super) fn waterfall(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
         }
     }
     let (lo, hi) = value_range(bars.iter().flat_map(|(b, t, _)| [*b, *t])).unwrap_or((0.0, 0.0));
-    let ys = nice_scale(lo, hi, true);
+    let ys = axis_scale(lo, hi, None, true, &chart.y_axis);
     let f = Fmt::new(&s.number_format);
-    let plot = frame(ctx, area, CatAxis::Labels(labels, &[]), &ValAxis { scale: ys, fmt: &f }, None, false, chart.gridlines);
+    let plot = frame(ctx, area, CatAxis::Labels(labels, &[], false), &ValAxis { scale: ys, fmt: &f }, None, false, chart.gridlines);
     if !plot.ok() {
         return;
     }
@@ -723,7 +723,7 @@ pub(super) fn radar(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
     }
     let (cx, cy) = (area.cx(), area.cy());
     let (lo, hi) = value_range(data.series.iter().flat_map(|s| s.values.iter().flatten().copied())).unwrap_or((0.0, 0.0));
-    let sc = nice_scale(lo, hi, true);
+    let sc = axis_scale(lo, hi, None, true, &chart.y_axis);
     let f = Fmt::new(data.series.first().map(|s| s.number_format.as_str()).unwrap_or("General"));
     let ang = |j: usize| j as f32 / ncat as f32 * TAU;
     let pt = |a: f32, rr: f32| [cx + rr * a.sin(), cy - rr * a.cos()];
@@ -799,9 +799,9 @@ fn quantile(sorted: &[f64], q: f64, method: QuartileMethod) -> f64 {
 pub(super) fn box_whisker(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
     let labels: Vec<String> = data.series.iter().map(|s| s.name.clone()).collect();
     let Some((lo, hi)) = value_range(data.series.iter().flat_map(|s| s.values.iter().flatten().copied())) else { return };
-    let ys = nice_scale(lo, hi, false);
+    let ys = axis_scale(lo, hi, None, false, &chart.y_axis);
     let f = Fmt::new(data.series.first().map(|s| s.number_format.as_str()).unwrap_or("General"));
-    let plot = frame(ctx, area, CatAxis::Labels(Labels::List(&labels), &[]), &ValAxis { scale: ys, fmt: &f }, None, false, chart.gridlines);
+    let plot = frame(ctx, area, CatAxis::Labels(Labels::List(&labels), &[], false), &ValAxis { scale: ys, fmt: &f }, None, false, chart.gridlines);
     if !plot.ok() {
         return;
     }
@@ -848,9 +848,9 @@ pub(super) fn stock(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
     }
     let labels = Labels::cats(data, ncat);
     let Some((lo, hi)) = value_range(data.series.iter().flat_map(|s| s.values.iter().flatten().copied())) else { return };
-    let ys = nice_scale(lo, hi, false);
+    let ys = axis_scale(lo, hi, None, false, &chart.y_axis);
     let f = Fmt::new(data.series.first().map(|s| s.number_format.as_str()).unwrap_or("General"));
-    let plot = frame(ctx, area, CatAxis::Labels(labels, &[]), &ValAxis { scale: ys, fmt: &f }, None, false, chart.gridlines);
+    let plot = frame(ctx, area, CatAxis::Labels(labels, &[], false), &ValAxis { scale: ys, fmt: &f }, None, false, chart.gridlines);
     if !plot.ok() {
         return;
     }

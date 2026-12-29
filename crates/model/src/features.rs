@@ -727,6 +727,87 @@ impl Default for ChartDataTable {
     }
 }
 
+/// Axis range settings (Excel's Format Axis ▸ Axis Options ▸ Bounds/Units, logarithmic scale and
+/// "Values in reverse order"). Every bound and unit is `None` for Auto: the renderer then picks
+/// it from the data, as it did before these settings existed.
+///
+/// On a logarithmic axis (base 10) a unit is the multiplier between ticks: a major unit of 10
+/// ticks 1, 10, 100, … and 100 ticks every second power of ten. A unit of exactly 1, as some
+/// files write it, also means one power of ten per tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartAxis {
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub major_unit: Option<f64>,
+    pub minor_unit: Option<f64>,
+    /// Logarithmic scale, base 10 (`c:logBase`).
+    pub log: bool,
+    /// Values (or categories) in reverse order (`c:orientation val="maxMin"`).
+    pub reverse: bool,
+}
+
+impl ChartAxis {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Why these settings cannot be used, if they cannot. A command that would store them is
+    /// refused whole, so a chart never holds a combination the renderer has to guess at.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, v) in [("Minimum", self.min), ("Maximum", self.max), ("Major unit", self.major_unit), ("Minor unit", self.minor_unit)] {
+            if v.is_some_and(|v| !v.is_finite()) {
+                return Err(format!("{name} must be a finite number."));
+            }
+        }
+        if let (Some(min), Some(max)) = (self.min, self.max)
+            && min >= max
+        {
+            return Err("The axis minimum must be less than the maximum.".into());
+        }
+        for (name, v) in [("Major unit", self.major_unit), ("Minor unit", self.minor_unit)] {
+            if v.is_some_and(|v| v <= 0.0) {
+                return Err(format!("{name} must be greater than zero."));
+            }
+            if self.log && v.is_some_and(|v| v < 1.0) {
+                return Err(format!("{name} on a logarithmic axis is the multiplier between ticks (such as 10) and must be at least 1."));
+            }
+        }
+        if self.log {
+            if self.min.is_some_and(|v| v <= 0.0) {
+                return Err("A logarithmic axis minimum must be greater than zero.".into());
+            }
+            if self.max.is_some_and(|v| v <= 0.0) {
+                return Err("A logarithmic axis maximum must be greater than zero.".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// These settings with anything unusable dropped (a file can hold what a command would
+    /// refuse): non-finite values, non-positive units, a minimum at or above the maximum, and
+    /// non-positive bounds on a logarithmic axis all become Auto.
+    pub fn sanitized(mut self) -> Self {
+        for v in [&mut self.min, &mut self.max] {
+            if v.is_some_and(|v| !v.is_finite() || (self.log && v <= 0.0)) {
+                *v = None;
+            }
+        }
+        for v in [&mut self.major_unit, &mut self.minor_unit] {
+            if v.is_some_and(|v| !v.is_finite() || v <= 0.0 || (self.log && v < 1.0)) {
+                *v = None;
+            }
+        }
+        if let (Some(min), Some(max)) = (self.min, self.max)
+            && min >= max
+        {
+            self.min = None;
+            self.max = None;
+        }
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Chart {
     pub id: u32,
@@ -749,6 +830,16 @@ pub struct Chart {
     pub first_slice_angle: u16,
     pub x_title: Option<String>,
     pub y_title: Option<String>,
+    /// The horizontal axis: a value axis on scatter/bubble charts; on category charts only its
+    /// `reverse` (categories in reverse order) is used.
+    #[serde(default, skip_serializing_if = "ChartAxis::is_default")]
+    pub x_axis: ChartAxis,
+    /// The primary value axis (vertical, or horizontal on a bar chart).
+    #[serde(default, skip_serializing_if = "ChartAxis::is_default")]
+    pub y_axis: ChartAxis,
+    /// The secondary value axis, when a series is plotted on it.
+    #[serde(default, skip_serializing_if = "ChartAxis::is_default")]
+    pub y2_axis: ChartAxis,
     /// Source range when created from a selection (for Switch Row/Column).
     pub source: Option<String>,
     pub by_rows: bool,
@@ -1528,6 +1619,9 @@ mod series_kind_tests {
             first_slice_angle: 0,
             x_title: None,
             y_title: None,
+            x_axis: Default::default(),
+            y_axis: Default::default(),
+            y2_axis: Default::default(),
             source: None,
             by_rows: false,
             pivot: None,
@@ -1691,6 +1785,9 @@ mod tests {
             first_slice_angle: 0,
             x_title: None,
             y_title: None,
+            x_axis: Default::default(),
+            y_axis: Default::default(),
+            y2_axis: Default::default(),
             source: None,
             by_rows: false,
             pivot: None,

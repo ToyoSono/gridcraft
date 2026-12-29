@@ -58,6 +58,9 @@ fn chart(kind: ChartKind) -> Chart {
         first_slice_angle: 0,
         x_title: Some("Quarter".into()),
         y_title: Some("Revenue".into()),
+        x_axis: Default::default(),
+        y_axis: Default::default(),
+        y2_axis: Default::default(),
         source: None,
         by_rows: false,
         pivot: None,
@@ -1930,10 +1933,10 @@ fn drawing_and_resolving_agree_on_the_combo_plot_kind() {
 
 #[test]
 fn ticks_of_a_scale_off_the_step_grid_start_at_its_min() {
-    let s = Scale { min: 3.0, max: 7.0, step: 4.0 };
+    let s = Scale { min: 3.0, max: 7.0, step: 4.0, ..Scale::default() };
     assert_eq!(s.ticks(), vec![3.0, 7.0]);
     // Aligned scales still snap float error away.
-    let s = Scale { min: 0.0, max: 1.0, step: 0.1 };
+    let s = Scale { min: 0.0, max: 1.0, step: 0.1, ..Scale::default() };
     assert!((s.ticks()[3] - 0.3).abs() < 1e-12 && s.ticks()[0] == 0.0);
 }
 
@@ -2655,5 +2658,63 @@ fn narrow_style_9_bars_retain_visible_fill() {
 
         assert_eq!(narrow_bars.len(), count, "Direct unmerged path must emit all {count} bars individually for {kind:?}");
         assert!(narrow_bars.iter().all(Option::is_none), "Narrow style 9 bars must omit the 1 px white outline: {narrow_bars:?}");
+    }
+}
+
+#[test]
+fn axis_settings_fix_bounds_units_log_and_reverse() {
+    let axis = ChartAxis { min: Some(10.0), max: Some(50.0), major_unit: Some(10.0), minor_unit: Some(5.0), ..Default::default() };
+    let s = axis_scale(0.0, 44.0, None, true, &axis);
+    assert_eq!((s.min, s.max, s.step), (10.0, 50.0, 10.0));
+    assert_eq!(s.ticks(), vec![10.0, 20.0, 30.0, 40.0, 50.0]);
+    assert_eq!(s.minor_ticks(), vec![10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0]);
+    assert!((s.frac(30.0) - 0.5).abs() < 1e-6);
+    // One bound fixed past the automatic other moves the automatic bound out.
+    let s = axis_scale(0.0, 40.0, None, true, &ChartAxis { min: Some(100.0), ..Default::default() });
+    assert!(s.min == 100.0 && s.max > 100.0, "{s:?}");
+    // A unit that does not divide the span ticks from the minimum and stops at the maximum.
+    let s = axis_scale(0.0, 95.0, None, true, &ChartAxis { min: Some(0.0), max: Some(95.0), major_unit: Some(20.0), ..Default::default() });
+    assert_eq!(s.ticks(), vec![0.0, 20.0, 40.0, 60.0, 80.0]);
+
+    let log = ChartAxis { log: true, ..Default::default() };
+    let s = axis_scale(0.0, 500.0, Some(5.0), true, &log);
+    assert_eq!((s.min, s.max), (1.0, 1000.0));
+    assert_eq!(s.ticks(), vec![1.0, 10.0, 100.0, 1000.0]);
+    assert!((s.frac(10.0) - 1.0 / 3.0).abs() < 1e-6);
+    assert!(s.frac(0.0) < 0.0 && s.frac(-5.0) < 0.0);
+    let s = axis_scale(0.0, 500.0, Some(5.0), true, &ChartAxis { log: true, major_unit: Some(100.0), reverse: true, ..Default::default() });
+    assert_eq!(s.ticks(), vec![1.0, 100.0]);
+    assert!((s.frac(1.0) - 1.0).abs() < 1e-6 && s.frac(1000.0).abs() < 1e-6, "reversed log axis");
+}
+
+#[test]
+fn rendered_axes_honour_bounds_and_category_reverse() {
+    let mut c = chart(ChartKind::ColumnClustered);
+    c.y_axis = ChartAxis { min: Some(0.0), max: Some(80000.0), major_unit: Some(20000.0), ..Default::default() };
+    let prims = render(&c, &sample(ChartKind::ColumnClustered), 640.0, 400.0, &ApproxMeasure);
+    let t = texts(&prims);
+    for label in ["$0", "$20,000", "$40,000", "$60,000", "$80,000"] {
+        assert!(t.contains(&label), "{label} in {t:?}");
+    }
+    assert!(!t.contains(&"$70,000"), "automatic bound replaced: {t:?}");
+
+    // Categories in reverse order: Q1's label sits right of Q6's.
+    c.x_axis.reverse = true;
+    let prims = render(&c, &sample(ChartKind::ColumnClustered), 640.0, 400.0, &ApproxMeasure);
+    let x_of = |name: &str| {
+        prims.iter().find_map(|p| match p {
+            Prim::Text { x, text, .. } if text == name => Some(*x),
+            _ => None,
+        })
+    };
+    assert!(x_of("Q1") > x_of("Q6"), "Q1 {:?} Q6 {:?}", x_of("Q1"), x_of("Q6"));
+
+    // Scatter value X bounds.
+    let mut c = chart(ChartKind::Scatter);
+    c.x_axis = ChartAxis { min: Some(0.0), max: Some(10.0), major_unit: Some(2.5), ..Default::default() };
+    let prims = render(&c, &sample(ChartKind::Scatter), 640.0, 400.0, &ApproxMeasure);
+    let t = texts(&prims);
+    for label in ["0", "2.5", "5.0", "7.5", "10.0"] {
+        assert!(t.contains(&label), "{label} in {t:?}");
     }
 }

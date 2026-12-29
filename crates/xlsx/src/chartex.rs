@@ -174,6 +174,13 @@ pub(crate) fn from_dml_chartex(dc: craft_drawingml::chart::Chart, root: Option<&
             .join("\n");
         (!text.trim().is_empty()).then_some(text)
     };
+    // A chartex value axis carries its bounds as `valScaling` attributes; units and log scale
+    // have no chartex form the model reads, so they stay Auto here.
+    let y_axis = root
+        .and_then(|r| r.path(&["chart", "plotArea"]))
+        .and_then(|pa| pa.kids("axis").find_map(|a| a.child("valScaling")))
+        .map(|v| gridcraft_model::ChartAxis { min: v.attr_f64("min"), max: v.attr_f64("max"), ..Default::default() }.sanitized())
+        .unwrap_or_default();
     Some(Chart {
         id: 0,
         kind,
@@ -189,6 +196,9 @@ pub(crate) fn from_dml_chartex(dc: craft_drawingml::chart::Chart, root: Option<&
         first_slice_angle: 0,
         x_title: dc.axis_titles.0.or_else(|| axis_title(false)),
         y_title: dc.axis_titles.1.or_else(|| axis_title(true)),
+        x_axis: Default::default(),
+        y_axis,
+        y2_axis: Default::default(),
         source: None,
         by_rows: false,
         pivot: None,
@@ -432,9 +442,20 @@ pub fn write_chartex(wb: &Workbook, si: usize, ch: &Chart, names: &mut Vec<Strin
         let _ =
             write!(s, "<cx:axis id=\"0\"><cx:catScaling gapWidth=\"{}\"/>{}<cx:tickLabels/></cx:axis>", esc_attr(gap), title(ch.x_title.as_deref()));
         if ch.kind != ChartKind::Funnel {
+            let bounds = {
+                let axis = ch.y_axis.sanitized();
+                let mut b = String::new();
+                if let Some(max) = axis.max {
+                    let _ = write!(b, " max=\"{}\"", crate::xml::num(max));
+                }
+                if let Some(min) = axis.min {
+                    let _ = write!(b, " min=\"{}\"", crate::xml::num(min));
+                }
+                b
+            };
             let _ = write!(
                 s,
-                "<cx:axis id=\"1\"><cx:valScaling/>{}{}<cx:tickLabels/></cx:axis>",
+                "<cx:axis id=\"1\"><cx:valScaling{bounds}/>{}{}<cx:tickLabels/></cx:axis>",
                 title(ch.y_title.as_deref()),
                 if ch.gridlines {
                     format!("<cx:majorGridlines><cx:spPr><a:ln w=\"9525\"><a:solidFill>{GREY}</a:solidFill></a:ln></cx:spPr></cx:majorGridlines>")

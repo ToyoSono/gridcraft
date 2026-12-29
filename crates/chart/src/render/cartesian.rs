@@ -3,7 +3,7 @@ use super::lines::{decimate_area, draw_markers, draw_runs};
 use super::trend::{draw_trend_labels, draw_trendlines, max_backward, max_forward, max_forward_slots, supports_trendline};
 use super::{
     Chart, ChartData, ChartKind, Ctx, Fmt, HAlign, LABEL_SIZE, MAX_LABELS, MAX_LINE_PTS, MAX_MARKERS, MAX_POINTS, MIN_BAR_PX, Prim, Rgba, Scale,
-    SeriesData, TEXT, VAlign, WHITE, clean, nice_scale,
+    SeriesData, TEXT, VAlign, WHITE, axis_scale, clean,
 };
 
 // ---------------------------------------------------------------- cartesian (column/bar/line/area/combo)
@@ -252,7 +252,7 @@ fn series_spans(data: &ChartData, fams: &[Fam], sec: &[bool], ncat: usize) -> Ve
     spans
 }
 
-fn axis_scales(data: &ChartData, fams: &[Fam], sec: &[bool], spans: &[Vec<Option<(f64, f64)>>]) -> Vec<(Scale, Fmt)> {
+fn axis_scales(chart: &Chart, data: &ChartData, fams: &[Fam], sec: &[bool], spans: &[Vec<Option<(f64, f64)>>]) -> Vec<(Scale, Fmt)> {
     // Axis scales.
     let mut axes: Vec<(Scale, Fmt)> = Vec::new();
     for axis in [false, true] {
@@ -268,11 +268,25 @@ fn axis_scales(data: &ChartData, fams: &[Fam], sec: &[bool], spans: &[Vec<Option
             spans.get(*i).into_iter().flatten().flatten().flat_map(move |(b, t)| [*b, *t].into_iter().skip(usize::from(line)))
         }));
         let (lo, hi) = range.unwrap_or((0.0, 0.0));
+        let settings = if axis { &chart.y2_axis } else { &chart.y_axis };
         let (scale, fmt) = if all100 {
-            (Scale { min: if lo < -1e-9 { -1.0 } else { 0.0 }, max: if hi > 1e-9 || lo >= -1e-9 { 1.0 } else { 0.0 }, step: 0.2 }, Fmt::new("0%"))
+            // A 100% axis is fixed at 0–100% (its bounds are shares, not data values); only
+            // reversing it is honoured.
+            let fixed = Scale {
+                min: if lo < -1e-9 { -1.0 } else { 0.0 },
+                max: if hi > 1e-9 || lo >= -1e-9 { 1.0 } else { 0.0 },
+                step: 0.2,
+                reverse: settings.reverse,
+                ..Scale::default()
+            };
+            (fixed, Fmt::new("0%"))
         } else {
             let code = members.first().and_then(|i| data.series.get(*i)).map(|s| s.number_format.as_str()).unwrap_or("General");
-            (nice_scale(lo, hi, force_zero), Fmt::new(code))
+            // The smallest positive top value: a logarithmic axis's automatic minimum comes
+            // from it, since the span itself reaches the bars' zero base.
+            let pos_lo =
+                members.iter().flat_map(|i| spans.get(*i).into_iter().flatten().flatten().map(|(_, t)| *t)).filter(|v| *v > 0.0).reduce(f64::min);
+            (axis_scale(lo, hi, pos_lo, force_zero, settings), Fmt::new(code))
         };
         axes.push((scale, fmt));
         if !axis && sec.iter().all(|s| !s) {
@@ -325,7 +339,7 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
 
     let spans = series_spans(data, &fams, &sec, ncat);
 
-    let axes = axis_scales(data, &fams, &sec, &spans);
+    let axes = axis_scales(chart, data, &fams, &sec, &spans);
     let Some((s1, f1)) = axes.first() else { return };
     let y1 = ValAxis { scale: *s1, fmt: f1 };
     let y2 = axes.get(1).map(|(s, f)| ValAxis { scale: *s, fmt: f });
@@ -344,7 +358,7 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
     // starts no group).
     let outer: Vec<&[String]> = data.category_levels.iter().map(|l| l.get(..ncat_slots).unwrap_or(l)).collect();
     let (area, table) = super::table::reserve(ctx, chart, data, area, ncat_slots);
-    let category_axis = super::table::category_axis(&table, labels, &outer);
+    let category_axis = super::table::category_axis(&table, labels, &outer, chart.x_axis.reverse);
     let plot = frame(ctx, area, category_axis, &y1, y2.as_ref(), horizontal, chart.gridlines);
     if !plot.ok() {
         return;
@@ -352,8 +366,20 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
     let scale_of = |i: usize| -> Scale { if sec.get(i).copied().unwrap_or(false) { y2.as_ref().map(|a| a.scale).unwrap_or(*s1) } else { *s1 } };
     let cat_len = if horizontal { plot.h } else { plot.w };
     let cw = cat_len / ncat_slots as f32;
-    let center = |j: usize| if horizontal { plot.bottom() - (j as f32 + 0.5) * cw } else { plot.x + (j as f32 + 0.5) * cw };
-    let vpos = |v: f64, sc: &Scale| if horizontal { plot.x + sc.frac(v) * plot.w } else { plot.bottom() - sc.frac(v) * plot.h };
+    let cat_reverse = chart.x_axis.reverse;
+    let center = |j: usize| {
+        let slot = if cat_reverse { ncat_slots - 1 - j.min(ncat_slots - 1) } else { j };
+        if horizontal { plot.bottom() - (slot as f32 + 0.5) * cw } else { plot.x + (slot as f32 + 0.5) * cw }
+    };
+    // Clamped to the plot: a bar whose base is outside the axis range starts at the axis, and
+    // a point beyond a fixed bound sits on the plot's edge rather than over the labels.
+    let vpos = |v: f64, sc: &Scale| {
+        if horizontal {
+            (plot.x + sc.frac(v) * plot.w).clamp(plot.x, plot.right())
+        } else {
+            (plot.bottom() - sc.frac(v) * plot.h).clamp(plot.y, plot.bottom())
+        }
+    };
 
     let (slot_of, nslots) = column_slots(&fams, &sec);
     let bw = cw / (nslots + 1.5);
@@ -477,7 +503,10 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
         }
         let sc = scale_of(i);
         let pts: Vec<(f64, f64)> = s.values.iter().take(ncat).enumerate().filter_map(|(j, v)| v.map(|v| ((j + 1) as f64, v))).collect();
-        let frac = |x: f64, y: f64| ((x - 0.5) / ncat_slots as f64, (y - sc.min) / (sc.max - sc.min));
+        let frac = |x: f64, y: f64| {
+            let fx = (x - 0.5) / ncat_slots as f64;
+            (if cat_reverse { 1.0 - fx } else { fx }, sc.frac_raw(y))
+        };
         let px = |(fx, fy): (f64, f64)| {
             if horizontal {
                 [plot.x + fy as f32 * plot.w, plot.bottom() - fx as f32 * plot.h]
@@ -488,7 +517,7 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
         draw_trendlines(ctx, s, &pts, &frac, &px, &mut trend_labels, (0.5, ncat_slots as f64 + 0.5));
     }
     draw_trend_labels(ctx, plot, &trend_labels);
-    super::table::draw(ctx, chart, data, plot, table.as_ref());
+    super::table::draw(ctx, chart, data, plot, table.as_ref(), cat_reverse);
 }
 
 // ---------------------------------------------------------------- scatter & bubble
@@ -520,8 +549,14 @@ pub(super) fn scatter(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) 
         }
     }
     let Some((ylo, yhi)) = value_range(all.iter().flatten().flatten().map(|p| p.1)) else { return };
-    let xs = nice_scale(xlo, xhi, false);
-    let ys = nice_scale(ylo, yhi, false);
+    let pos = |f: fn(&(f64, f64)) -> f64| all.iter().flatten().flatten().map(f).filter(|v| *v > 0.0).reduce(f64::min);
+    let xs = axis_scale(xlo, xhi, pos(|p| p.0), false, &chart.x_axis);
+    let ys = axis_scale(ylo, yhi, pos(|p| p.1), false, &chart.y_axis);
+    // Points outside a fixed bound are not drawn (Excel clips them out of the plot).
+    let all: Vec<Vec<Option<(f64, f64)>>> = all
+        .into_iter()
+        .map(|pts| pts.into_iter().map(|p| p.filter(|(x, y)| (xs.min..=xs.max).contains(x) && (ys.min..=ys.max).contains(y))).collect())
+        .collect();
     let fx = Fmt::new("General");
     let fy = Fmt::new(data.series.first().map(|s| s.number_format.as_str()).unwrap_or("General"));
     let plot = frame(ctx, area, CatAxis::Numeric(xs, &fx), &ValAxis { scale: ys, fmt: &fy }, None, false, chart.gridlines);
@@ -578,7 +613,7 @@ pub(super) fn scatter(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) 
             continue;
         }
         let pts: Vec<(f64, f64)> = pts.iter().flatten().copied().collect();
-        let frac = |x: f64, y: f64| ((x - xs.min) / (xs.max - xs.min), (y - ys.min) / (ys.max - ys.min));
+        let frac = |x: f64, y: f64| (xs.frac_raw(x), ys.frac_raw(y));
         let px = |(fx, fy): (f64, f64)| [plot.x + fx as f32 * plot.w, plot.bottom() - fy as f32 * plot.h];
         draw_trendlines(ctx, s, &pts, &frac, &px, &mut trend_labels, (xs.min, xs.max));
     }

@@ -314,6 +314,40 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
             }
         });
     });
+    ui.collapsing("Axes", |ui| {
+        use gridcraft_chart::ChartKind as K;
+        let secondary = chart.series.iter().any(|s| s.secondary);
+        // (title, command key, settings, is a value axis)
+        let axes: Vec<(&str, &str, gridcraft_chart::ChartAxis, bool)> = match chart.kind {
+            K::Pie | K::Doughnut | K::Treemap | K::Sunburst | K::Funnel => Vec::new(),
+            K::Scatter | K::ScatterLines | K::Bubble => {
+                vec![("Horizontal (value) axis", "xAxis", chart.x_axis, true), ("Vertical (value) axis", "yAxis", chart.y_axis, true)]
+            }
+            K::BarClustered | K::BarStacked | K::BarStacked100 => {
+                vec![("Horizontal (value) axis", "yAxis", chart.y_axis, true), ("Vertical (category) axis", "xAxis", chart.x_axis, false)]
+            }
+            K::Histogram | K::Pareto | K::Waterfall | K::BoxWhisker | K::Stock | K::Radar => {
+                vec![("Vertical (value) axis", "yAxis", chart.y_axis, true)]
+            }
+            _ => {
+                let mut v = vec![("Vertical (value) axis", "yAxis", chart.y_axis, true)];
+                if secondary {
+                    v.push(("Secondary vertical (value) axis", "y2Axis", chart.y2_axis, true));
+                }
+                v.push(("Horizontal (category) axis", "xAxis", chart.x_axis, false));
+                v
+            }
+        };
+        if axes.is_empty() {
+            ui.label("This chart type has no axis to format.");
+        }
+        if matches!(chart.kind, K::ColumnStacked100 | K::BarStacked100 | K::LineStacked100 | K::LineStacked100Markers | K::AreaStacked100) {
+            ui.label("A 100% stacked axis is fixed at 0–100%; only reversing it applies.");
+        }
+        for (title, key, axis, value) in axes {
+            axis_editor(app, ui, id, title, key, axis, value);
+        }
+    });
     ui.collapsing("Data Table", |ui| {
         let supported = chart.supports_data_table();
         let mut on = chart.data_table.is_some();
@@ -408,6 +442,85 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
             ui.data_mut(|d| d.remove::<(f32, f32)>(draft));
         }
     });
+}
+
+/// One axis of the Format Chart pane's Axes section: bounds and units (each with an Auto
+/// checkbox; empty is Auto), logarithmic scale and reverse order. Every edit runs `chart.set`
+/// with just that setting, so an invalid combination is refused with its reason and the chart
+/// is unchanged. A category axis (`value` false) offers reverse order only.
+fn axis_editor(app: &mut SheetApp, ui: &mut Ui, id: u32, title: &str, key: &str, axis: gridcraft_chart::ChartAxis, value: bool) {
+    ui.strong(title);
+    let send = |app: &mut SheetApp, field: &str, v: Json| {
+        let mut axis = serde_json::Map::new();
+        axis.insert(field.into(), v);
+        let mut params = serde_json::Map::new();
+        params.insert("chart".into(), json!(id));
+        params.insert(key.into(), Json::Object(axis));
+        app.run_or_alert("chart.set", Json::Object(params));
+    };
+    if value {
+        for (label, field, current) in [
+            ("Minimum", "min", axis.min),
+            ("Maximum", "max", axis.max),
+            ("Major unit", "majorUnit", axis.major_unit),
+            ("Minor unit", "minorUnit", axis.minor_unit),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                // Unchecking Auto enables the empty field for typing; nothing is sent until a
+                // number is committed (leaving it empty returns to Auto).
+                let manual_id = egui::Id::unique(("gridcraft.axis_manual", id, key, field));
+                let manual = ui.data_mut(|d| d.get_temp::<bool>(manual_id)).unwrap_or(false);
+                let mut auto = current.is_none() && !manual;
+                if ui.checkbox(&mut auto, "Auto").changed() {
+                    if auto {
+                        ui.data_mut(|d| d.remove::<bool>(manual_id));
+                        if current.is_some() {
+                            send(app, field, Json::Null);
+                        }
+                    } else {
+                        ui.data_mut(|d| d.insert_temp(manual_id, true));
+                    }
+                }
+                let field_id = egui::Id::unique(("gridcraft.axis_value", id, key, field));
+                let text = current.map(|v| format!("{v}")).unwrap_or_default();
+                let committed = ui.add_enabled_ui(!auto, |ui| crate::widgets::committed_text(ui, field_id, &text, Some(90.0))).inner;
+                if let Some(text) = committed {
+                    ui.data_mut(|d| d.remove::<bool>(manual_id));
+                    let text = text.trim();
+                    if text.is_empty() {
+                        if current.is_some() {
+                            send(app, field, Json::Null);
+                        }
+                    } else {
+                        match text.parse::<f64>() {
+                            Ok(v) if v.is_finite() => send(app, field, json!(v)),
+                            _ => app.alert("Enter a number, or leave the field empty for Auto.".into()),
+                        }
+                    }
+                }
+            });
+        }
+        let mut log = axis.log;
+        if ui.checkbox(&mut log, "Logarithmic scale (base 10)").changed() {
+            send(app, "log", json!(log));
+        }
+        if axis.log {
+            ui.label(egui::RichText::new("Units are the multiplier between ticks, such as 10.").small());
+        }
+    }
+    let mut reverse = axis.reverse;
+    let reverse_label = if value { "Values in reverse order" } else { "Categories in reverse order" };
+    if ui.checkbox(&mut reverse, reverse_label).changed() {
+        send(app, "reverse", json!(reverse));
+    }
+    if !axis.is_default() && ui.small_button("Reset axis to Auto").clicked() {
+        let mut params = serde_json::Map::new();
+        params.insert("chart".into(), json!(id));
+        params.insert(key.into(), Json::Null);
+        app.run_or_alert("chart.set", Json::Object(params));
+    }
+    ui.add_space(4.0);
 }
 
 /// A chart slider that keeps the value being dragged in a per-chart draft and submits it once

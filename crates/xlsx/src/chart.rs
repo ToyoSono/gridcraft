@@ -9,7 +9,7 @@ use craft_drawingml::color::SchemeSlot;
 use craft_drawingml::style::{ColorBase, ColorRef as DmlColor, Fill as DmlFill};
 use gridcraft_core::{CellRef, RangeRef, Value, category_levels};
 use gridcraft_formula::Expr;
-use gridcraft_model::{Chart, ChartDataTable, ChartKind, Color, LegendPos, LineDash, Series, Trendline, TrendlineKind, Workbook};
+use gridcraft_model::{Chart, ChartAxis, ChartDataTable, ChartKind, Color, LegendPos, LineDash, Series, Trendline, TrendlineKind, Workbook};
 
 use crate::drawing::{dml_color, srgb};
 use crate::xml::{El, esc, num};
@@ -488,6 +488,25 @@ thread_local! {
     pub(crate) static VAL_AXIS_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The axis settings of a `c:catAx`/`c:valAx`: scaling (log base, orientation, bounds) and, on
+/// a value axis, the major/minor units. A category axis keeps only its orientation. A log base
+/// other than 10 reads as logarithmic (base 10 is what the model holds and writes; an unedited
+/// chart keeps its original part, base included).
+fn read_axis(a: Option<&El>, value: bool) -> ChartAxis {
+    let Some(a) = a else { return ChartAxis::default() };
+    let scaling = a.child("scaling");
+    let num = |e: Option<&El>, name: &str| e.and_then(|e| e.child(name)).and_then(|c| c.attr_f64("val"));
+    ChartAxis {
+        min: value.then(|| num(scaling, "min")).flatten(),
+        max: value.then(|| num(scaling, "max")).flatten(),
+        major_unit: value.then(|| num(Some(a), "majorUnit")).flatten(),
+        minor_unit: value.then(|| num(Some(a), "minorUnit")).flatten(),
+        log: value && num(scaling, "logBase").is_some_and(|b| b >= 2.0),
+        reverse: scaling.and_then(|sc| sc.child_val("orientation")) == Some("maxMin"),
+    }
+    .sanitized()
+}
+
 pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut ChartReadBudget) -> (Chart, Vec<PivotSeriesCache>) {
     let plot = root.and_then(|r| r.path(&["chart", "plotArea"]));
     let groups: Vec<&El> = plot.map(|p| p.children.iter().filter(|g| g.name.ends_with("Chart")).collect()).unwrap_or_default();
@@ -541,6 +560,19 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
     };
     let title_of = |a: Option<&El>| a.and_then(|a| a.child("title")).map(axis_title);
     let axis_titles = if plot.is_some() { (title_of(x_ax), title_of(y_ax)) } else { dc.axis_titles.clone() };
+    // The secondary value axis: a shown `valAx` outside the primary pair, on the far side.
+    let y_id = y_ax.and_then(|a| a.child_val("axId"));
+    let y2_ax = plot
+        .into_iter()
+        .flat_map(|p| p.kids("valAx"))
+        .filter(|a| !primary(a) && a.child_val("axId") != y_id)
+        .max_by_key(|a| (shown(a), matches!(a.child_val("axPos"), Some("r" | "t"))));
+    let scatter_axes = matches!(primary_kind, ChartKind::Scatter | ChartKind::ScatterLines | ChartKind::Bubble);
+    let (x_axis, y_axis, y2_axis) = if plot.is_some() {
+        (read_axis(x_ax, scatter_axes), read_axis(y_ax, true), read_axis(y2_ax, true))
+    } else {
+        (ChartAxis::default(), ChartAxis::default(), ChartAxis::default())
+    };
     // Each series element with its axes and the kind its group draws it as (a line's markers and
     // a scatter's lines are the series' own), in the order the shared reader lists them.
     let ser_els: Vec<(&El, bool, ChartKind)> = groups
@@ -681,6 +713,9 @@ pub(crate) fn from_dml_chart(dc: DmlChart, root: Option<&El>, budget: &mut Chart
         first_slice_angle: dc.first_slice_angle,
         x_title: axis_titles.0,
         y_title: axis_titles.1,
+        x_axis,
+        y_axis,
+        y2_axis,
         source: None,
         by_rows: false,
         pivot,
@@ -1203,11 +1238,29 @@ struct Ax<'a> {
     grid: bool,
     title: Option<&'a str>,
     crosses_max: bool,
+    /// Bounds, units, log scale and orientation (a category axis writes orientation only).
+    axis: ChartAxis,
 }
 
 fn axis_xml(a: &Ax<'_>) -> String {
+    let axis = a.axis.sanitized();
+    // CT_Scaling order: logBase, orientation, max, min.
+    let mut scaling = String::from("<c:scaling>");
+    if !a.cat && axis.log {
+        scaling.push_str("<c:logBase val=\"10\"/>");
+    }
+    let _ = write!(scaling, "<c:orientation val=\"{}\"/>", if axis.reverse { "maxMin" } else { "minMax" });
+    if !a.cat {
+        if let Some(max) = axis.max {
+            let _ = write!(scaling, "<c:max val=\"{}\"/>", num(max));
+        }
+        if let Some(min) = axis.min {
+            let _ = write!(scaling, "<c:min val=\"{}\"/>", num(min));
+        }
+    }
+    scaling.push_str("</c:scaling>");
     let mut s = format!(
-        "<c:{0}><c:axId val=\"{1}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"{2}\"/><c:axPos val=\"{3}\"/>",
+        "<c:{0}><c:axId val=\"{1}\"/>{scaling}<c:delete val=\"{2}\"/><c:axPos val=\"{3}\"/>",
         if a.cat { "catAx" } else { "valAx" },
         a.id,
         a.delete as u8,
@@ -1215,6 +1268,9 @@ fn axis_xml(a: &Ax<'_>) -> String {
     );
     if a.grid {
         s.push_str("<c:majorGridlines/>");
+        if axis.minor_unit.is_some() {
+            s.push_str("<c:minorGridlines/>");
+        }
     }
     if let Some(t) = a.title {
         s.push_str(&title_xml(t));
@@ -1228,7 +1284,15 @@ fn axis_xml(a: &Ax<'_>) -> String {
     if a.cat {
         s.push_str("<c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/></c:catAx>");
     } else {
-        s.push_str("<c:crossBetween val=\"between\"/></c:valAx>");
+        // CT_ValAx order: crossBetween, majorUnit, minorUnit.
+        s.push_str("<c:crossBetween val=\"between\"/>");
+        if let Some(u) = axis.major_unit {
+            let _ = write!(s, "<c:majorUnit val=\"{}\"/>", num(u));
+        }
+        if let Some(u) = axis.minor_unit {
+            let _ = write!(s, "<c:minorUnit val=\"{}\"/>", num(u));
+        }
+        s.push_str("</c:valAx>");
     }
     s
 }
@@ -1355,6 +1419,7 @@ pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart, book_name: &str) -> Str
             grid: false,
             title: ch.x_title.as_deref(),
             crosses_max: false,
+            axis: ch.x_axis,
         }));
         s.push_str(&axis_xml(&Ax {
             cat: false,
@@ -1365,6 +1430,7 @@ pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart, book_name: &str) -> Str
             grid: ch.gridlines,
             title: ch.y_title.as_deref(),
             crosses_max: false,
+            axis: ch.y_axis,
         }));
     }
     // The secondary axes: their categories (or x values) hidden, their values on the far side.
@@ -1375,8 +1441,21 @@ pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart, book_name: &str) -> Str
         Axes::Category => (true, "b", "r"),
     };
     if !cat_pos.is_empty() {
-        s.push_str(&axis_xml(&Ax { cat, id: 3, cross: 4, pos: cat_pos, delete: true, grid: false, title: None, crosses_max: false }));
-        s.push_str(&axis_xml(&Ax { cat: false, id: 4, cross: 3, pos: val_pos, delete: false, grid: false, title: None, crosses_max: true }));
+        // The hidden secondary category axis follows the primary one's direction; a hidden
+        // secondary value (x) axis has no settings of its own in the model.
+        let hidden = if cat { ChartAxis { reverse: ch.x_axis.reverse, ..ChartAxis::default() } } else { ChartAxis::default() };
+        s.push_str(&axis_xml(&Ax { cat, id: 3, cross: 4, pos: cat_pos, delete: true, grid: false, title: None, crosses_max: false, axis: hidden }));
+        s.push_str(&axis_xml(&Ax {
+            cat: false,
+            id: 4,
+            cross: 3,
+            pos: val_pos,
+            delete: false,
+            grid: false,
+            title: None,
+            crosses_max: true,
+            axis: ch.y2_axis,
+        }));
     }
     if let Some(t) = &ch.data_table {
         let _ = write!(
