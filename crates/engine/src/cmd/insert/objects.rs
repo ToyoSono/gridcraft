@@ -106,6 +106,9 @@ pub(super) fn insert_picture(s: &mut Session, p: &Json) -> Result<Json> {
         data: data.into(),
         mime,
         alt: str_param(p, "alt").unwrap_or("").into(),
+        name: String::new(),
+        line: None,
+        line_width_pt: None,
     };
     let sheet = d.wb.active_sheet();
     edit(s, |cx| {
@@ -994,5 +997,330 @@ pub(super) fn set_anchor_mode(s: &mut Session, p: &Json) -> Result<Json> {
         let Some(a) = cx.sheet_mut(sheet)?.object_anchor_mut(o) else { return Err(bad("object.setAnchorMode", "no such object")) };
         a.mode = mode;
         Ok(json!({"mode": anchor_mode_name(mode)}))
+    })
+}
+
+/// Moves `a` so its top-left corner sits at sheet position `x`/`y` (either may stay):
+/// the anchor cell becomes the cell containing the position, the offset the rest.
+fn set_anchor_xy(sh: &crate::model::Sheet, a: &mut Anchor, x: Option<f64>, y: Option<f64>) {
+    if let Some(x) = x {
+        let (mut col, mut rest) = (0u32, x);
+        while col + 1 < gridcraft_core::MAX_COLS {
+            let w = f64::from(sh.col_width(col));
+            if rest < w {
+                break;
+            }
+            rest -= w;
+            col += 1;
+        }
+        a.cell = CellRef::new(a.cell.row, col);
+        a.dx = rest as f32;
+    }
+    if let Some(y) = y {
+        let (mut row, mut rest) = (0u32, y);
+        while row + 1 < gridcraft_core::MAX_ROWS {
+            let h = f64::from(sh.row_height(row));
+            if rest < h {
+                break;
+            }
+            rest -= h;
+            row += 1;
+        }
+        a.cell = CellRef::new(row, a.cell.col);
+        a.dy = rest as f32;
+    }
+}
+
+/// One colour a format command names: a colour, or "none" (no fill / no line / no border).
+enum FormatColor {
+    Color(Color),
+    None,
+}
+
+fn format_color(p: &Json, key: &str) -> Result<Option<FormatColor>> {
+    match p.get(key) {
+        None => Ok(None),
+        Some(Json::String(s)) if s.eq_ignore_ascii_case("none") => Ok(Some(FormatColor::None)),
+        Some(v) => crate::cmd::format::color_param(Some(v))
+            .map(|c| Some(FormatColor::Color(c)))
+            .ok_or_else(|| bad("object.format", format!("`{key}` must be a colour like \"#4472C4\", \"auto\" or \"none\""))),
+    }
+}
+
+/// Formats shapes and pictures (the Format pane): size, position, rotation, fill, line,
+/// text formatting, name, picture alt text and border, as one undo step for every object
+/// named. Only the properties named change; a property an object cannot take (fill on a
+/// picture, alt text on a shape, rotation on a picture) is an error for the whole command,
+/// so nothing is half-formatted.
+pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
+    use gridcraft_model::{ShapeTextAlign, ShapeTextAnchor};
+    let refs = objects_param(p, "object.format")?;
+    let (sheet, refs) = check_objects(s, &refs, "object.format")?;
+    let d = s.doc()?;
+    let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
+    if sh.is_protected() {
+        return Err(EngineError::Other(PROTECTED.into()));
+    }
+    // Parse and validate everything before changing anything.
+    let num = |key: &str, lo: f64, hi: f64| -> Result<Option<f64>> {
+        match p.get(key) {
+            None => Ok(None),
+            Some(v) => v
+                .as_f64()
+                .filter(|n| n.is_finite() && (lo..=hi).contains(n))
+                .map(Some)
+                .ok_or_else(|| bad("object.format", format!("`{key}` must be a number from {lo} to {hi}"))),
+        }
+    };
+    let width = num("width", 0.1, 100_000.0)?;
+    let height = num("height", 0.0, 100_000.0)?;
+    let x = num("x", 0.0, 10_000_000.0)?;
+    let y = num("y", 0.0, 10_000_000.0)?;
+    let rotation = num("rotation", -3600.0, 3600.0)?;
+    let line_width = match p.get("lineWidthPt") {
+        None => None,
+        Some(Json::Null) => Some(None),
+        Some(_) => Some(num("lineWidthPt", 0.0, 1584.0)?),
+    };
+    let font_size = match p.get("fontSize") {
+        None => None,
+        Some(Json::Null) => Some(None),
+        Some(_) => Some(num("fontSize", 1.0, 400.0)?.map(|v| v as f32)),
+    };
+    let fill = format_color(p, "fill")?;
+    let line = format_color(p, "line")?;
+    let text_color = match p.get("textColor") {
+        None => None,
+        Some(Json::Null) => Some(None),
+        Some(v) => Some(Some(
+            crate::cmd::format::color_param(Some(v)).ok_or_else(|| bad("object.format", "`textColor` must be a colour like \"#000000\" or null"))?,
+        )),
+    };
+    let text = |key: &str, max: usize| -> Result<Option<String>> {
+        match p.get(key) {
+            None => Ok(None),
+            Some(Json::Null) => Ok(Some(String::new())),
+            Some(Json::String(v)) if v.chars().count() <= max => Ok(Some(v.clone())),
+            Some(_) => Err(bad("object.format", format!("`{key}` must be a string of at most {max} characters"))),
+        }
+    };
+    let name = text("name", 255)?;
+    let alt = text("alt", 32_767)?;
+    let font = text("font", 255)?;
+    let bold = bool_param(p, "bold");
+    let italic = bool_param(p, "italic");
+    if (p.get("bold").is_some() && bold.is_none()) || (p.get("italic").is_some() && italic.is_none()) {
+        return Err(bad("object.format", "`bold` and `italic` must be true or false"));
+    }
+    let align = match str_param(p, "align") {
+        None if p.get("align").is_none() => None,
+        Some("left") => Some(Some(ShapeTextAlign::Left)),
+        Some("center") => Some(Some(ShapeTextAlign::Center)),
+        Some("right") => Some(Some(ShapeTextAlign::Right)),
+        _ if p.get("align") == Some(&Json::Null) => Some(None),
+        _ => return Err(bad("object.format", "`align` must be left, center, right or null")),
+    };
+    let text_anchor = match str_param(p, "textAnchor") {
+        None if p.get("textAnchor").is_none() => None,
+        Some("top") => Some(Some(ShapeTextAnchor::Top)),
+        Some("middle") => Some(Some(ShapeTextAnchor::Middle)),
+        Some("bottom") => Some(Some(ShapeTextAnchor::Bottom)),
+        _ if p.get("textAnchor") == Some(&Json::Null) => Some(None),
+        _ => return Err(bad("object.format", "`textAnchor` must be top, middle, bottom or null")),
+    };
+    let reset_size = bool_param(p, "resetSize").unwrap_or(false);
+    if reset_size && (width.is_some() || height.is_some()) {
+        return Err(bad("object.format", "`resetSize` cannot be combined with `width` or `height`"));
+    }
+    let any = width.is_some()
+        || height.is_some()
+        || x.is_some()
+        || y.is_some()
+        || rotation.is_some()
+        || line_width.is_some()
+        || font_size.is_some()
+        || fill.is_some()
+        || line.is_some()
+        || text_color.is_some()
+        || name.is_some()
+        || alt.is_some()
+        || font.is_some()
+        || bold.is_some()
+        || italic.is_some()
+        || align.is_some()
+        || text_anchor.is_some()
+        || reset_size;
+    if !any {
+        return Err(bad("object.format", "name at least one property to change"));
+    }
+    // Which objects each property can apply to.
+    let shape_only = fill.is_some()
+        || rotation.is_some()
+        || font.is_some()
+        || font_size.is_some()
+        || bold.is_some()
+        || italic.is_some()
+        || text_color.is_some()
+        || align.is_some()
+        || text_anchor.is_some();
+    let image_only = alt.is_some() || reset_size;
+    for o in &refs {
+        match o.kind {
+            ObjKind::Shape => {
+                if image_only {
+                    return Err(bad("object.format", "`alt` and `resetSize` apply to pictures, not shapes"));
+                }
+                let kind = sh.shapes.iter().find(|v| v.id == o.id).map(|v| v.kind);
+                if rotation.is_some() && kind == Some(ShapeKind::Ink) {
+                    return Err(bad("object.format", "ink cannot be rotated"));
+                }
+                let text_props = font.is_some()
+                    || font_size.is_some()
+                    || bold.is_some()
+                    || italic.is_some()
+                    || text_color.is_some()
+                    || align.is_some()
+                    || text_anchor.is_some();
+                if text_props && matches!(kind, Some(ShapeKind::Ink | ShapeKind::Icon)) {
+                    return Err(bad("object.format", "ink and icons have no text to format"));
+                }
+            }
+            ObjKind::Image => {
+                if shape_only {
+                    return Err(bad(
+                        "object.format",
+                        "fill, rotation and text formatting apply to shapes, not pictures (a picture's border is `line`)",
+                    ));
+                }
+            }
+            _ => return Err(bad("object.format", "only shapes and pictures can be formatted this way")),
+        }
+    }
+    // A picture's natural size for `resetSize`, read before the edit.
+    let natural: Vec<(u32, (f32, f32))> = if reset_size {
+        refs.iter()
+            .filter_map(|o| sh.images.iter().find(|im| im.id == o.id))
+            .map(|im| {
+                let size = if im.mime.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("image/svg+xml") {
+                    crate::svg_picture::validate_svg(&im.data).unwrap_or((im.anchor.width, im.anchor.height))
+                } else {
+                    crate::io::image_size(&im.data).map_or((im.anchor.width, im.anchor.height), |(w, h)| (w as f32, h as f32))
+                };
+                // As on insert: shrunk to fit 640 points wide, never enlarged.
+                let scale = (640.0 / size.0.max(1.0)).min(1.0);
+                (im.id, (size.0 * scale, size.1 * scale))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    edit(s, |cx| {
+        let sh = cx.sheet_mut(sheet)?;
+        // Positions first, while the sheet geometry the anchors were read with still holds.
+        let mut anchors: Vec<(ObjRef, Anchor)> = Vec::with_capacity(refs.len());
+        for o in &refs {
+            let mut a = sh.object_anchor(*o).ok_or_else(|| bad("object.format", "no such object"))?;
+            if let Some(w) = width {
+                a.width = w.min(size_cap(a.width)) as f32;
+            }
+            if let Some(h) = height {
+                a.height = h.min(size_cap(a.height)) as f32;
+            }
+            if let Some((_, (w, h))) = natural.iter().find(|(id, _)| *id == o.id) {
+                a.width = *w;
+                a.height = *h;
+            }
+            set_anchor_xy(sh, &mut a, x, y);
+            anchors.push((*o, a));
+        }
+        for (o, a) in anchors {
+            if let Some(slot) = sh.object_anchor_mut(o) {
+                *slot = a;
+            }
+        }
+        for o in &refs {
+            match o.kind {
+                ObjKind::Shape => {
+                    let Some(sp) = sh.shapes.iter_mut().find(|v| v.id == o.id) else { continue };
+                    if let Some(r) = rotation {
+                        sp.rotation = r.rem_euclid(360.0) as f32;
+                    }
+                    match &fill {
+                        Some(FormatColor::None) => {
+                            sp.fill = Color::Auto;
+                            sp.format.no_fill = true;
+                        }
+                        Some(FormatColor::Color(c)) => {
+                            sp.fill = *c;
+                            sp.format.no_fill = false;
+                        }
+                        None => {}
+                    }
+                    match &line {
+                        Some(FormatColor::None) => sp.format.no_line = true,
+                        Some(FormatColor::Color(c)) => {
+                            sp.line = *c;
+                            sp.format.no_line = false;
+                        }
+                        None => {}
+                    }
+                    if let Some(w) = line_width {
+                        sp.format.line_width_pt = w;
+                        if w.is_some() {
+                            sp.format.no_line = false;
+                        }
+                    }
+                    if let Some(n) = &name {
+                        sp.format.name = n.trim().to_string();
+                    }
+                    if let Some(f) = &font {
+                        sp.format.font = (!f.trim().is_empty()).then(|| f.trim().to_string());
+                    }
+                    if let Some(v) = font_size {
+                        sp.format.font_size = v;
+                    }
+                    if let Some(v) = bold {
+                        sp.format.bold = v;
+                    }
+                    if let Some(v) = italic {
+                        sp.format.italic = v;
+                    }
+                    if let Some(v) = text_color {
+                        sp.format.text_color = v;
+                    }
+                    if let Some(v) = align {
+                        sp.format.align = v;
+                    }
+                    if let Some(v) = text_anchor {
+                        sp.format.anchor = v;
+                    }
+                }
+                ObjKind::Image => {
+                    let Some(im) = sh.images.iter_mut().find(|v| v.id == o.id) else { continue };
+                    match &line {
+                        Some(FormatColor::None) => {
+                            im.line = None;
+                            im.line_width_pt = None;
+                        }
+                        Some(FormatColor::Color(c)) => im.line = Some(*c),
+                        None => {}
+                    }
+                    if let Some(w) = line_width {
+                        im.line_width_pt = w;
+                        if w.is_some() && im.line.is_none() {
+                            im.line = Some(Color::Auto);
+                        }
+                    }
+                    if let Some(n) = &name {
+                        im.name = n.trim().to_string();
+                    }
+                    if let Some(a) = &alt {
+                        im.alt = a.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(json!({"objects": refs}))
     })
 }

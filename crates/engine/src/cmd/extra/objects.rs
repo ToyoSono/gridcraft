@@ -99,10 +99,12 @@ pub(super) fn selection_pane(s: &mut Session, _: &Json) -> Result<Json> {
     let mut v = Vec::new();
     for c in &sh.shapes {
         let kind = if c.kind == ShapeKind::Equation { "equation" } else { "shape" };
-        v.push(json!({"kind": kind, "id": c.id, "name": format!("{:?} {}", c.kind, c.id), "at": c.anchor.cell.a1(), "anchorMode": anchor_mode_name(c.anchor.mode)}));
+        let name = if c.format.name.trim().is_empty() { format!("{:?} {}", c.kind, c.id) } else { c.format.name.clone() };
+        v.push(json!({"kind": kind, "id": c.id, "name": name, "at": c.anchor.cell.a1(), "anchorMode": anchor_mode_name(c.anchor.mode)}));
     }
     for c in &sh.images {
-        v.push(json!({"kind": "image", "id": c.id, "name": format!("Picture {}", c.id), "at": c.anchor.cell.a1(), "anchorMode": anchor_mode_name(c.anchor.mode)}));
+        let name = if c.name.trim().is_empty() { format!("Picture {}", c.id) } else { c.name.clone() };
+        v.push(json!({"kind": "image", "id": c.id, "name": name, "at": c.anchor.cell.a1(), "anchorMode": anchor_mode_name(c.anchor.mode)}));
     }
     for c in &sh.charts {
         v.push(json!({"kind": "chart", "id": c.id, "name": format!("Chart {}", c.id), "title": c.title, "at": c.anchor.cell.a1(), "anchorMode": anchor_mode_name(c.anchor.mode)}));

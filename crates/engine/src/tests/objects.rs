@@ -2918,3 +2918,91 @@ fn copying_an_svg_picture_publishes_its_original_bytes_and_pastes_back() {
     assert!(svg.contains("data:image/svg+xml;base64,"), "embedded as a data: image: {svg}");
     assert!(svg.contains("<ellipse"), "the shape beside it: {svg}");
 }
+
+#[test]
+fn format_shape_applies_properties_as_one_undo_step() {
+    let mut s = s();
+    let id = id_of(&s.execute("insert.shape", json!({"kind": "rectangle", "at": "B2", "text": "Hi"})).unwrap(), "shape");
+    s.execute(
+        "object.format",
+        json!({"kind": "shape", "id": id, "width": 200, "height": 100, "x": 130, "y": 45, "rotation": 30,
+               "fill": "#FF0000", "line": "#00FF00", "lineWidthPt": 2.5, "name": "My Box",
+               "font": "Arial", "fontSize": 18, "bold": true, "italic": true, "textColor": "#0000FF",
+               "align": "center", "textAnchor": "middle"}),
+    )
+    .unwrap();
+    let sp = &sheet(&s, 0).shapes[0];
+    assert_eq!((sp.anchor.width, sp.anchor.height), (200.0, 100.0));
+    // x=130 with 64pt columns lands in column C (128..192) at offset 2; y=45 in row 3 (40..60) at 5.
+    assert_eq!((sp.anchor.cell, sp.anchor.dx, sp.anchor.dy), (at("C3"), 2.0, 5.0));
+    assert_eq!(sp.rotation, 30.0);
+    assert_eq!(sp.fill, gridcraft_model::Color::Rgb(0xFF0000));
+    assert_eq!(sp.line, gridcraft_model::Color::Rgb(0x00FF00));
+    assert_eq!(sp.format.line_width_pt, Some(2.5));
+    assert_eq!(sp.format.name, "My Box");
+    assert_eq!(sp.format.font.as_deref(), Some("Arial"));
+    assert_eq!(sp.format.font_size, Some(18.0));
+    assert!(sp.format.bold && sp.format.italic);
+    assert_eq!(sp.format.text_color, Some(gridcraft_model::Color::Rgb(0x0000FF)));
+    assert_eq!(sp.format.align, Some(gridcraft_model::ShapeTextAlign::Center));
+    assert_eq!(sp.format.anchor, Some(gridcraft_model::ShapeTextAnchor::Middle));
+    // One undo step takes the whole format back.
+    s.execute("edit.undo", json!({})).unwrap();
+    let sp = &sheet(&s, 0).shapes[0];
+    assert_eq!((sp.anchor.width, sp.rotation, sp.format.name.as_str()), (144.0, 0.0, ""));
+    // No fill / no line, then a colour again clears them.
+    s.execute("object.format", json!({"kind": "shape", "id": id, "fill": "none", "line": "none"})).unwrap();
+    let sp = &sheet(&s, 0).shapes[0];
+    assert!(sp.format.no_fill && sp.format.no_line);
+    s.execute("object.format", json!({"kind": "shape", "id": id, "fill": "#123456", "lineWidthPt": null})).unwrap();
+    let sp = &sheet(&s, 0).shapes[0];
+    assert!(!sp.format.no_fill && sp.format.line_width_pt.is_none());
+}
+
+#[test]
+fn format_picture_border_alt_name_and_reset_size() {
+    let mut s = s();
+    // A 4x2 PNG header is enough for the natural size.
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&[0, 0, 0, 13]);
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&400u32.to_be_bytes());
+    png.extend_from_slice(&200u32.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let b64 = crate::io::base64_encode(&png);
+    let id = id_of(&s.execute("insert.picture", json!({"base64": b64, "at": "B2", "width": 100, "height": 100})).unwrap(), "image");
+    s.execute("object.format", json!({"kind": "image", "id": id, "line": "#FF0000", "lineWidthPt": 1.5, "name": "Logo", "alt": "Company logo"}))
+        .unwrap();
+    let im = &sheet(&s, 0).images[0];
+    assert_eq!(im.line, Some(gridcraft_model::Color::Rgb(0xFF0000)));
+    assert_eq!(im.line_width_pt, Some(1.5));
+    assert_eq!((im.name.as_str(), im.alt.as_str()), ("Logo", "Company logo"));
+    s.execute("object.format", json!({"kind": "image", "id": id, "resetSize": true})).unwrap();
+    let im = &sheet(&s, 0).images[0];
+    assert_eq!((im.anchor.width, im.anchor.height), (400.0, 200.0), "reset to the natural size");
+    s.execute("object.format", json!({"kind": "image", "id": id, "line": "none"})).unwrap();
+    let im = &sheet(&s, 0).images[0];
+    assert_eq!((im.line, im.line_width_pt), (None, None), "no border clears colour and width");
+}
+
+#[test]
+fn format_several_objects_and_refuses_what_an_object_cannot_take() {
+    let mut s = s();
+    let a = id_of(&s.execute("insert.shape", json!({"kind": "rectangle", "at": "B2"})).unwrap(), "shape");
+    let b = id_of(&s.execute("insert.shape", json!({"kind": "ellipse", "at": "D2"})).unwrap(), "shape");
+    let img = super::add_image(&mut s, "F2", AnchorMode::MoveOnly);
+    s.execute("object.format", json!({"objects": [{"kind": "shape", "id": a}, {"kind": "shape", "id": b}], "fill": "#00FF00", "width": 90})).unwrap();
+    for sp in &sheet(&s, 0).shapes {
+        assert_eq!((sp.fill, sp.anchor.width), (gridcraft_model::Color::Rgb(0x00FF00), 90.0));
+    }
+    // A property one object cannot take refuses the whole command, changing nothing.
+    let before = sheet(&s, 0).shapes[0].fill;
+    assert!(s.execute("object.format", json!({"objects": [{"kind": "shape", "id": a}, {"kind": "image", "id": img}], "fill": "#FF0000"})).is_err());
+    assert_eq!(sheet(&s, 0).shapes[0].fill, before);
+    assert!(s.execute("object.format", json!({"kind": "shape", "id": a, "alt": "x"})).is_err());
+    assert!(s.execute("object.format", json!({"kind": "image", "id": img, "rotation": 10})).is_err());
+    assert!(s.execute("object.format", json!({"kind": "shape", "id": a, "width": -5})).is_err());
+    assert!(s.execute("object.format", json!({"kind": "shape", "id": a, "fill": "reddish"})).is_err());
+    assert!(s.execute("object.format", json!({"kind": "shape", "id": a})).is_err(), "no property named");
+    assert!(s.execute("object.format", json!({"kind": "shape", "id": 9999, "width": 10})).is_err());
+}

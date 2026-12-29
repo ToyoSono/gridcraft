@@ -28,8 +28,8 @@ use chart::{chart_delete, chart_set, chart_switch, insert_chart};
 use cond_format::{add_cf, clear_cf, insert_icon, manage_cf};
 use links::{comment, delete_comment, insert_link, open_link, reply_comment, resolve_comment, show_note};
 use objects::{
-    copy_external_objects, copy_objects, delete_object, duplicate_objects, insert_picture, insert_shape, insert_sparkline, move_object,
-    paste_external_objects, paste_objects, set_anchor_mode, shape_set_text,
+    copy_external_objects, copy_objects, delete_object, duplicate_objects, format_objects, insert_picture, insert_shape, insert_sparkline,
+    move_object, paste_external_objects, paste_objects, set_anchor_mode, shape_set_text,
 };
 use table::{format_as_table, insert_table, table_convert, table_flag, table_rename, table_style, table_total_fn};
 pub fn specs() -> Vec<CommandSpec> {
@@ -224,6 +224,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{kind: chart|image|shape|slicer|equation|control, id, at?: \"C3\", dx?, dy?, width?, height? (each at most 10,000 points, or the object's current size when a file made it larger), rotation?: degrees clockwise (shapes, not ink)} or {objects: [{kind, id, at?, dx?, dy?}, …]} (several move as one undo step)",
             has_doc,
             move_object
+        ),
+        cmd!(
+            "object.format",
+            "Format Shape or Picture",
+            [],
+            None,
+            "{kind: shape|image, id} or {objects: [{kind, id}, …]}, plus any of width?, height?, x?, y? (points; x/y from the top-left of A1), rotation? (shapes), fill?: \"#4472C4\"|auto|none (shapes), line?: \"#000000\"|auto|none (shape outline, picture border), lineWidthPt?: number|null, name?, font?, fontSize?: number|null, bold?, italic?, textColor?: \"#000000\"|null, align?: left|center|right|null, textAnchor?: top|middle|bottom|null, alt? (pictures), resetSize?: true (pictures) — one undo step; a property an object cannot take is an error",
+            has_doc,
+            format_objects
         ),
         cmd!(
             "object.setAnchorMode",
