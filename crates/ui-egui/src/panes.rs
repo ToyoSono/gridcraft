@@ -742,7 +742,7 @@ fn format_object(app: &mut SheetApp, ui: &mut Ui) {
             });
         }
     }
-    let text_shapes: Vec<_> = shapes.iter().filter(|sp| !matches!(sp.kind, ShapeKind::Ink | ShapeKind::Icon)).collect();
+    let text_shapes: Vec<_> = shapes.iter().filter(|sp| sp.kind.holds_text()).collect();
     if !text_shapes.is_empty() && images.is_empty() && text_shapes.len() == shapes.len() {
         egui::CollapsingHeader::new("Text").default_open(true).show(ui, |ui| {
             let f = &text_shapes[0].format;

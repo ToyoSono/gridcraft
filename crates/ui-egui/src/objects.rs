@@ -128,9 +128,7 @@ pub fn open_action(sh: &Sheet, o: ObjRef) -> OpenAction {
     match o.kind {
         ObjKind::Chart => OpenAction::FormatChart(o.id),
         ObjKind::Equation => OpenAction::EditEquation(o.id),
-        ObjKind::Shape if sh.shapes.iter().any(|s| s.id == o.id && matches!(s.kind, ShapeKind::TextBox | ShapeKind::WordArt)) => {
-            OpenAction::EditText(o.id)
-        }
+        ObjKind::Shape if sh.shapes.iter().any(|s| s.id == o.id && s.kind.holds_text()) => OpenAction::EditText(o.id),
         ObjKind::Control => OpenAction::EditControl(o.id),
         ObjKind::Shape | ObjKind::Image | ObjKind::Slicer => OpenAction::Select,
     }
@@ -152,6 +150,13 @@ impl SheetApp {
             OpenAction::Select => {}
         }
         action
+    }
+
+    /// The shape whose text F2, typing or Edit Text edits: the one selected object, when it
+    /// is a shape that holds editable text (not an icon, ink or an equation).
+    pub fn shape_text_target(&self, sh: &Sheet) -> Option<u32> {
+        let o = self.selected_object().filter(|o| o.kind == ObjKind::Shape)?;
+        sh.shapes.iter().find(|s| s.id == o.id && s.kind.holds_text()).map(|s| s.id)
     }
 
     /// The one selected object, when exactly one is selected: resize and rotate handles, the

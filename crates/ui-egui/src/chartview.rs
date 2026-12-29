@@ -199,6 +199,26 @@ fn area_mesh(v: &[Pos2], col: Color32) -> egui::Mesh {
     mesh
 }
 
+/// The rectangle a shape's text is laid out in, inside its frame `r` at zoom `z`: Excel's
+/// small insets, narrowed to the inscribed rectangle for an ellipse, to the wide lower half
+/// for a triangle, and given a line's height about its middle for a line or arrow (whose
+/// frame may be flat). Painting and the in-place editor share it, so text does not jump
+/// when editing starts or ends.
+pub(crate) fn shape_text_rect(kind: ShapeKind, r: Rect, z: f32) -> Rect {
+    let inset = vec2(7.2, 3.6) * z;
+    let inner = Rect::from_min_max(r.min + inset, r.max - inset);
+    let inner = if inner.is_positive() { inner } else { r };
+    match kind {
+        ShapeKind::Ellipse => Rect::from_center_size(inner.center(), inner.size() * std::f32::consts::FRAC_1_SQRT_2),
+        ShapeKind::Triangle => Rect::from_min_max(
+            pos2(inner.center().x - inner.width() / 4.0, inner.center().y),
+            pos2(inner.center().x + inner.width() / 4.0, inner.bottom()),
+        ),
+        ShapeKind::Line | ShapeKind::Arrow => Rect::from_center_size(r.center(), vec2(inner.width().max(1.0), (20.0 * z).max(inner.height()))),
+        _ => inner,
+    }
+}
+
 /// A shape's text with its formatting: size, bold/italic, typeface, colour, outline, horizontal
 /// alignment and vertical anchor. Shapes other than text boxes default to white text centred in
 /// the shape; text boxes to black text at the top left.
@@ -214,8 +234,8 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
     // Default 14 px (as before); a set size is in points.
     let size = f.font_size.map_or(14.0, |pt| pt * 96.0 / 72.0).clamp(1.0, 2000.0) * z;
     let family = theme::cell_family(f.font.as_deref().unwrap_or(""), f.bold, f.italic);
-    let inset = 4.0;
-    let width = (r.width() - 2.0 * inset).max(1.0);
+    let tr = shape_text_rect(sp.kind, r, z);
+    let width = tr.width().max(1.0);
     let mut job = egui::text::LayoutJob::simple(sp.text.clone(), FontId::new(size, family), color, width);
     job.halign = match align {
         ShapeTextAlign::Left => egui::Align::LEFT,
@@ -224,17 +244,17 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
     };
     let g = p.layout_job(job);
     let x = match align {
-        ShapeTextAlign::Left => r.left() + inset,
-        ShapeTextAlign::Center => r.center().x,
-        ShapeTextAlign::Right => r.right() - inset,
+        ShapeTextAlign::Left => tr.left(),
+        ShapeTextAlign::Center => tr.center().x,
+        ShapeTextAlign::Right => tr.right(),
     };
     let y = match anchor {
-        ShapeTextAnchor::Top => r.top() + inset,
-        ShapeTextAnchor::Middle => r.center().y - g.size().y / 2.0,
-        ShapeTextAnchor::Bottom => r.bottom() - inset - g.size().y,
+        ShapeTextAnchor::Top => tr.top(),
+        ShapeTextAnchor::Middle => tr.center().y - g.size().y / 2.0,
+        ShapeTextAnchor::Bottom => tr.bottom() - g.size().y,
     };
     let pos = pos2(x, y);
-    let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
+    let clip = p.with_clip_rect(r.union(tr).intersect(p.clip_rect()));
     // WordArt's drop shadow: the text again, offset down and right, under everything else.
     if let Some(sc) = f.text_shadow.and_then(|c| c.resolve(&wb.theme)).map(theme::color32) {
         let d = (size * 0.05).clamp(1.0, 24.0);

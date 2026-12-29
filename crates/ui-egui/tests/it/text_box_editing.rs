@@ -239,3 +239,80 @@ fn protected_sheet_refuses_to_open_the_text_box_editor() {
     assert_eq!(shape(&h, id).text, ORIGINAL);
     assert_cell_unchanged(&h);
 }
+
+fn shape_fixture(kind: &str, text: &str) -> (Harness, u32) {
+    let mut session = Session::new();
+    session.new_workbook();
+    session.execute("cell.set", json!({"cell": "B2", "input": "cell stays"})).unwrap();
+    session.execute("selection.set", json!({"cell": "B2"})).unwrap();
+    let id = session.execute("insert.shape", json!({"kind": kind, "at": "B2", "width": 240, "height": 120, "text": text})).unwrap()["shape"]
+        .as_u64()
+        .unwrap() as u32;
+    let h = crate::common::harness_with(
+        crate::common::builder().with_size(vec2(1200.0, 800.0)).with_step_dt(1.0 / 60.0).with_os(egui::os::OperatingSystem::Mac),
+        crate::common::app(session),
+        4,
+    );
+    (h, id)
+}
+
+#[test]
+/// Double-clicking a rectangle edits its text in place: Enter is a newline, Delete and
+/// arrows act on the text (not the shape), Ctrl+Enter commits as one undo step, and an
+/// empty commit leaves the shape standing.
+fn double_click_rectangle_edits_text_and_ctrl_enter_commits() {
+    let (mut h, id) = shape_fixture("rectangle", "Old");
+    edit_box(&mut h, id);
+    assert!(h.state().text_box_editor.is_some(), "double-click opens the shape text editor");
+    h.check_accessibility();
+    replace(&mut h, "New text");
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    event(&mut h, Event::Text("second line".into()));
+    // Delete/Backspace/arrows while editing act on characters, never on the shape.
+    key(&mut h, Key::ArrowLeft, Modifiers::NONE);
+    key(&mut h, Key::Backspace, Modifiers::NONE);
+    key(&mut h, Key::Delete, Modifiers::NONE);
+    assert_eq!(h.state().text_box_editor.as_ref().unwrap().text, "New text\nsecond li");
+    assert_cell_unchanged(&h);
+    key(&mut h, Key::Enter, Modifiers::COMMAND);
+    assert!(h.state().text_box_editor.is_none(), "Ctrl/Cmd+Enter commits");
+    assert_eq!(shape(&h, id).text, "New text\nsecond li");
+    // One undo step for the whole session.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(shape(&h, id).text, "Old");
+    h.state_mut().run("edit.redo", json!({})).unwrap();
+    assert_eq!(shape(&h, id).text, "New text\nsecond li");
+    // Committing empty text leaves the shape with no text, not deleted.
+    edit_box(&mut h, id);
+    key(&mut h, Key::A, Modifiers::COMMAND);
+    key(&mut h, Key::Backspace, Modifiers::NONE);
+    let outside = cell_center(&h, "J15");
+    click(&mut h, outside);
+    assert_eq!(shape(&h, id).text, "");
+    assert_cell_unchanged(&h);
+}
+
+#[test]
+/// Esc cancels a shape text edit; F2 and typing with the shape selected start one
+/// (typing seeds the draft, replacing the old text until Esc restores it).
+fn shape_text_escape_f2_and_typing_while_selected() {
+    let (mut h, id) = shape_fixture("ellipse", "Keep me");
+    // Select the shape with one click, then type: the draft is seeded with the typed text.
+    h.run_steps(45);
+    let center = shape_rect(&h, id).center();
+    click(&mut h, center);
+    assert_eq!(h.state().selected_object().map(|o| o.id), Some(id));
+    event(&mut h, Event::Text("Typed".into()));
+    assert_eq!(h.state().text_box_editor.as_ref().map(|ed| ed.text.as_str()), Some("Typed"));
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(h.state().text_box_editor.is_none());
+    assert_eq!(shape(&h, id).text, "Keep me", "Esc restores the original text");
+    // F2 edits the existing text; an outside click commits.
+    key(&mut h, Key::F2, Modifiers::NONE);
+    assert_eq!(h.state().text_box_editor.as_ref().map(|ed| ed.text.as_str()), Some("Keep me"));
+    replace(&mut h, "Via F2");
+    let outside = cell_center(&h, "J15");
+    click(&mut h, outside);
+    assert_eq!(shape(&h, id).text, "Via F2");
+    assert_cell_unchanged(&h);
+}

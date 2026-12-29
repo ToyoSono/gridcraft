@@ -1397,12 +1397,14 @@ fn shape_text_rejects_invalid_targets_and_params() {
         json!({"id": 1.5, "text": "bad id"}),
         json!({"id": u64::from(u32::MAX) + 1, "text": "bad id"}),
         json!({"id": 999, "text": "unknown"}),
-        json!({"id": rectangle, "text": "not a text box"}),
     ] {
         assert!(matches!(s.execute("shape.setText", params), Err(crate::EngineError::BadParams { .. })));
         assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().wb, &before));
         assert_eq!(s.doc().unwrap().undo.len(), undo_len);
     }
+    // A rectangle holds text too (text inside shapes).
+    s.execute("shape.setText", json!({"id": rectangle, "text": "inside"})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().shapes.iter().find(|sh| sh.id == rectangle.as_u64().unwrap() as u32).unwrap().text, "inside");
     s.execute("home.insertSheet", json!({})).unwrap();
     assert!(matches!(s.execute("shape.setText", json!({"id": id, "text": "wrong sheet"})), Err(crate::EngineError::BadParams { .. })));
     assert_eq!(s.doc().unwrap().wb.sheet(0).unwrap().shapes[0].text, "Original");
@@ -1437,6 +1439,50 @@ fn shape_text_is_capped_like_a_cell() {
     assert!(matches!(s.execute("shape.setText", json!({"id": id, "text": too_long})), Err(crate::EngineError::BadParams { .. })));
     assert_eq!(s.doc().unwrap().wb.active().unwrap().shapes[0].text.chars().count(), 32_767);
     assert_eq!(s.doc().unwrap().undo.len(), undo_len);
+}
+
+#[test]
+fn shape_text_inside_every_shape_kind() {
+    let mut s = s();
+    // Every autoshape, line and arrow takes text, as one undo step; committing empty text
+    // leaves the shape standing with no text.
+    for kind in ["rectangle", "roundedRectangle", "ellipse", "triangle", "line", "arrow"] {
+        let id = s.execute("insert.shape", json!({"kind": kind, "at": "B2"})).unwrap()["shape"].clone();
+        let undo_len = s.doc().unwrap().undo.len();
+        s.execute("shape.setText", json!({"id": id, "text": format!("{kind}\ntext")})).unwrap();
+        let shape = s.doc().unwrap().wb.active().unwrap().shapes.iter().find(|sh| sh.id == id.as_u64().unwrap() as u32).unwrap();
+        assert_eq!(shape.text, format!("{kind}\ntext"), "{kind}");
+        assert_eq!(s.doc().unwrap().undo.len(), undo_len + 1, "{kind}: one undo step");
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().wb.active().unwrap().shapes.iter().find(|sh| sh.id == id.as_u64().unwrap() as u32).unwrap().text, "");
+        s.execute("edit.redo", json!({})).unwrap();
+        s.execute("shape.setText", json!({"id": id, "text": ""})).unwrap();
+        let shape = s.doc().unwrap().wb.active().unwrap().shapes.iter().find(|sh| sh.id == id.as_u64().unwrap() as u32).unwrap();
+        assert_eq!(shape.text, "", "{kind}: empty text");
+    }
+    // An icon's text is its name and an equation's its LaTeX: neither is editable text,
+    // and a refused edit changes nothing.
+    let icon = s.execute("insert.icons", json!({"name": "chart"})).unwrap();
+    let icon_id = icon["shape"].as_u64().or_else(|| icon["icon"].as_u64()).unwrap();
+    let equation = s.execute("insert.equation", json!({"latex": "x^2", "at": "B8"})).unwrap();
+    let equation_id = equation["equation"].as_u64().or_else(|| equation["shape"].as_u64()).unwrap();
+    let before = s.doc().unwrap().wb.clone();
+    for id in [icon_id, equation_id] {
+        assert!(matches!(s.execute("shape.setText", json!({"id": id, "text": "nope"})), Err(crate::EngineError::BadParams { .. })));
+    }
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().wb, &before), "a refused edit is atomic");
+    // Duplicate and copy/paste carry the text (and its formatting) with the shape.
+    let id = s.execute("insert.shape", json!({"kind": "ellipse", "at": "B12", "text": "carried"})).unwrap()["shape"].clone();
+    s.execute("object.format", json!({"kind": "shape", "id": id, "align": "right", "textAnchor": "bottom", "bold": true})).unwrap();
+    let dup = s.execute("object.duplicate", json!({"kind": "shape", "id": id})).unwrap();
+    let dup_id = dup["objects"][0]["id"].as_u64().unwrap() as u32;
+    let copy = s.doc().unwrap().wb.active().unwrap().shapes.iter().find(|sh| sh.id == dup_id).unwrap();
+    assert_eq!(copy.text, "carried");
+    assert!(copy.format.bold);
+    s.execute("object.copy", json!({"kind": "shape", "id": id})).unwrap();
+    let pasted = s.execute("object.paste", json!({})).unwrap();
+    let pasted_id = pasted["objects"][0]["id"].as_u64().unwrap() as u32;
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().shapes.iter().find(|sh| sh.id == pasted_id).unwrap().text, "carried");
 }
 
 #[test]

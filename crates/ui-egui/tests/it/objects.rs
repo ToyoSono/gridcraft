@@ -327,7 +327,9 @@ fn double_clicks_route_by_kind() {
         assert_eq!(open_action(sh, o.text_box), OpenAction::EditText(o.text_box.id));
         assert_eq!(open_action(sh, o.chart), OpenAction::FormatChart(o.chart.id));
         assert_eq!(open_action(sh, o.equation), OpenAction::EditEquation(o.equation.id));
-        for obj in [o.shape, o.image, o.slicer] {
+        // A shape's double-click edits the text inside it, as a text box's does.
+        assert_eq!(open_action(sh, o.shape), OpenAction::EditText(o.shape.id));
+        for obj in [o.image, o.slicer] {
             assert_eq!(open_action(sh, obj), OpenAction::Select, "{obj:?}");
         }
     }
@@ -349,7 +351,15 @@ fn double_clicks_route_by_kind() {
     assert_eq!(h.state().dialog.as_ref().map(|d| (d.name(), d.title.as_str())), Some(("equation", "Edit Equation")), "equations open the editor");
     h.state_mut().dialog = None;
 
-    for obj in [o.shape, o.image, o.slicer] {
+    // A shape's double-click edits the text inside it; Esc leaves it unchanged.
+    let p = grab_point(&h, &o, o.shape);
+    double_click(&mut h, p);
+    assert_eq!(h.state().selected_object(), Some(o.shape));
+    assert!(h.state().text_box_editor.as_ref().is_some_and(|e| e.id == o.shape.id), "shapes edit their text in place");
+    key(&mut h, Key::Escape);
+    assert!(h.state().text_box_editor.is_none());
+
+    for obj in [o.image, o.slicer] {
         let p = grab_point(&h, &o, obj);
         double_click(&mut h, p);
         assert_eq!(h.state().selected_object(), Some(obj));

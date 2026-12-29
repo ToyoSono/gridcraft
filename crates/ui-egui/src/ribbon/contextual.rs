@@ -186,9 +186,16 @@ pub(super) fn chart_design(app: &mut SheetApp, ui: &mut Ui) {
     }
 }
 
-/// Draws the Shape Format tab shown while shapes or pictures are selected: the Format
-/// pane entry (the pane itself holds the properties).
+/// Draws the Shape Format tab shown while shapes or pictures are selected: Edit Text for
+/// the one selected shape that holds text, and the Format pane entry (the pane itself
+/// holds the properties).
 pub(super) fn shape_format(app: &mut SheetApp, ui: &mut Ui) {
+    let target = app.session.active().and_then(|d| d.wb.active()).and_then(|sh| app.shape_text_target(sh));
+    if let Some(id) = target
+        && big_button(ui, Icon::TextBox, "Edit\nText", "Edit Text", false).clicked()
+    {
+        app.begin_shape_text_edit(id, None);
+    }
     if big_button(ui, Icon::Settings, "Format\nPane", "Format shape or picture pane", false).clicked() {
         app.grid.pane = Some("formatObject".into());
     }

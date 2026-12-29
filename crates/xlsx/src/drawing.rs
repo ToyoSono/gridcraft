@@ -844,7 +844,9 @@ fn write_plain_shape(s: &mut String, sh: &Shape, id: u64, name: usize, theme: &T
             Some(ShapeTextAnchor::Middle) => " anchor=\"ctr\"",
             Some(ShapeTextAnchor::Bottom) => " anchor=\"b\"",
             None if sh.kind == ShapeKind::TextBox => " anchor=\"t\"",
-            None => "",
+            // A shape's text defaults to the middle (as painted); DrawingML's own default is
+            // the top, so the middle is written out or Excel would move the text up.
+            None => " anchor=\"ctr\"",
         };
         if sh.kind == ShapeKind::WordArt {
             // Our WordArt marker: a (non-warping) text warp, which the reader maps back to WordArt.
@@ -856,7 +858,10 @@ fn write_plain_shape(s: &mut String, sh: &Shape, id: u64, name: usize, theme: &T
             let _ = write!(s, "<xdr:txBody><a:bodyPr wrap=\"square\" rtlCol=\"0\"{anchor}/><a:lstStyle/>");
         }
         let algn = match f.align {
-            None => "",
+            // A shape's text defaults to centred (as painted); DrawingML's own default is
+            // left, so the centre is written out. A text box defaults to left, unwritten.
+            None if sh.kind == ShapeKind::TextBox => "",
+            None => " algn=\"ctr\"",
             Some(ShapeTextAlign::Left) => " algn=\"l\"",
             Some(ShapeTextAlign::Center) => " algn=\"ctr\"",
             Some(ShapeTextAlign::Right) => " algn=\"r\"",

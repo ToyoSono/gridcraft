@@ -192,22 +192,22 @@ pub(super) fn insert_shape(s: &mut Session, p: &Json) -> Result<Json> {
     })
 }
 
-/// A text box holds at most as many characters as a cell.
+/// A shape's text holds at most as many characters as a cell.
 const SHAPE_TEXT_MAX_CHARS: usize = 32_767;
 
 pub(super) fn shape_set_text(s: &mut Session, p: &Json) -> Result<Json> {
     let id =
-        p.get("id").and_then(Json::as_u64).and_then(|id| u32::try_from(id).ok()).ok_or_else(|| bad("shape.setText", "`id` must be a text box id"))?;
+        p.get("id").and_then(Json::as_u64).and_then(|id| u32::try_from(id).ok()).ok_or_else(|| bad("shape.setText", "`id` must be a shape id"))?;
     let text = str_param(p, "text").ok_or_else(|| bad("shape.setText", "`text` must be a string"))?;
     if text.chars().nth(SHAPE_TEXT_MAX_CHARS).is_some() {
         return Err(bad("shape.setText", "`text` is longer than 32,767 characters"));
     }
     let d = s.doc()?;
     let sheet = d.wb.active_sheet();
-    let sh = d.wb.active().ok_or_else(|| bad("shape.setText", "no such text box"))?;
-    let shape = sh.shapes.iter().find(|shape| shape.id == id).ok_or_else(|| bad("shape.setText", "no such text box"))?;
-    if !matches!(shape.kind, ShapeKind::TextBox | ShapeKind::WordArt) {
-        return Err(bad("shape.setText", "the shape is not a text box"));
+    let sh = d.wb.active().ok_or_else(|| bad("shape.setText", "no such shape"))?;
+    let shape = sh.shapes.iter().find(|shape| shape.id == id).ok_or_else(|| bad("shape.setText", "no such shape"))?;
+    if !shape.kind.holds_text() {
+        return Err(bad("shape.setText", "the shape holds no editable text"));
     }
     if shape.kind == ShapeKind::WordArt && text.is_empty() {
         return Err(bad("shape.setText", "WordArt text must not be empty"));
@@ -223,7 +223,7 @@ pub(super) fn shape_set_text(s: &mut Session, p: &Json) -> Result<Json> {
         return ok();
     }
     edit(s, |cx| {
-        let shape = cx.sheet_mut(sheet)?.shapes.iter_mut().find(|shape| shape.id == id).ok_or_else(|| bad("shape.setText", "no such text box"))?;
+        let shape = cx.sheet_mut(sheet)?.shapes.iter_mut().find(|shape| shape.id == id).ok_or_else(|| bad("shape.setText", "no such shape"))?;
         shape.text = text.into();
         Ok(Json::Null)
     })
@@ -1181,8 +1181,8 @@ pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
                     || text_color.is_some()
                     || align.is_some()
                     || text_anchor.is_some();
-                if text_props && matches!(kind, Some(ShapeKind::Ink | ShapeKind::Icon)) {
-                    return Err(bad("object.format", "ink and icons have no text to format"));
+                if text_props && !kind.is_some_and(ShapeKind::holds_text) {
+                    return Err(bad("object.format", "ink, icons and equations have no text to format"));
                 }
             }
             ObjKind::Image => {
