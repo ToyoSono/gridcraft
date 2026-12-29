@@ -27,6 +27,7 @@ pub mod recent;
 pub mod record;
 pub mod sample;
 pub mod selection;
+pub mod svg_picture;
 pub mod tables;
 pub mod windows;
 

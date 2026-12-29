@@ -850,3 +850,298 @@ fn copying_objects_publishes_flavours_and_a_foreign_payload_pastes_objects() {
     h.run_steps(2);
     assert_eq!(shapes(&h), 3, "a foreign copy pastes again");
 }
+
+const MOLECULE_SVG: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="18.52539mm" height="20.64258mm" viewBox="0 0 70 78"><line x1="5" y1="5" x2="65" y2="73" stroke="black"/><text x="30" y="40" font-family="Arial" font-size="12">O</text></svg>"#;
+
+/// A fake system clipboard holding the flavours a vector copy publishes:
+/// SVG, a bitmap, HTML and text, each settable by the test.
+#[derive(Clone, Default)]
+struct FakeClipboard {
+    text: Rc<RefCell<Option<String>>>,
+    html: Rc<RefCell<Option<String>>>,
+    svg: Rc<RefCell<Option<Vec<u8>>>>,
+    image: Rc<RefCell<Option<image::RgbaImage>>>,
+    published: Rc<RefCell<Vec<gridcraft_ui_egui::ObjectFlavours>>>,
+}
+
+impl FakeClipboard {
+    fn services(&self) -> Services {
+        let (text, html, svg, image, published) =
+            (self.text.clone(), self.html.clone(), self.svg.clone(), self.image.clone(), self.published.clone());
+        Services {
+            copy_objects: Some(Box::new(move |flavours| {
+                published.borrow_mut().push(flavours.clone());
+                Ok(())
+            })),
+            paste_text: Some(Box::new(move || text.borrow().clone())),
+            paste_html: Some(Box::new(move || html.borrow().clone())),
+            paste_svg: Some(Box::new(move || svg.borrow().clone())),
+            paste_image: Some(Box::new(move || image.borrow().clone())),
+            ..Default::default()
+        }
+    }
+}
+
+#[test]
+fn an_svg_flavour_pastes_as_a_picture_not_as_markup_in_cells() {
+    // BKChem's copy: the SVG flavour beside its markup as text.
+    let clipboard = FakeClipboard::default();
+    *clipboard.text.borrow_mut() = Some(MOLECULE_SVG.to_string());
+    *clipboard.svg.borrow_mut() = Some(MOLECULE_SVG.as_bytes().to_vec());
+    let mut h = harness(clipboard.services());
+    h.state_mut().run("selection.set", json!({"cell": "C5"})).unwrap();
+    h.input_mut().events.push(Event::Paste(MOLECULE_SVG.to_string()));
+    h.run_steps(2);
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let pics = pictures(&h);
+    assert_eq!(pics.len(), 1, "one picture: {pics:?}");
+    assert_eq!(pics[0].0, "C5");
+    assert_eq!(pics[0].3, "image/svg+xml");
+    assert!((pics[0].1 - 52.5).abs() < 0.1 && (pics[0].2 - 58.5).abs() < 0.1, "physical size: {pics:?}");
+    assert_eq!(value_at(&h, "C5"), Some(Value::Empty), "no markup in the cell");
+    assert_eq!(h.state().selected_objects.len(), 1, "the pasted picture is selected");
+}
+
+#[test]
+fn a_textless_svg_copy_pastes_from_the_ribbon_and_from_ctrl_v() {
+    // WordCraft's copy of a BKChem molecule: vector flavours, no text,
+    // no bitmap. Ribbon Paste and Ctrl+V (which egui reports as no
+    // Paste event at all) both reach the SVG flavour.
+    let clipboard = FakeClipboard::default();
+    *clipboard.svg.borrow_mut() = Some(MOLECULE_SVG.as_bytes().to_vec());
+    let mut h = harness(clipboard.services());
+    h.state_mut().run("selection.set", json!({"cell": "B2"})).unwrap();
+    click_paste(&mut h);
+    assert_eq!(pictures(&h).len(), 1, "ribbon Paste: {:?}", pictures(&h));
+    assert_eq!(pictures(&h)[0].3, "image/svg+xml");
+
+    h.state_mut().run("selection.set", json!({"cell": "D6"})).unwrap();
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::Key {
+            key: egui::Key::V,
+            physical_key: Some(egui::Key::V),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        });
+    }
+    h.run_steps(2);
+    assert_eq!(pictures(&h).len(), 2, "Ctrl+V with no Paste event: {:?}", pictures(&h));
+    assert_eq!(pictures(&h)[1].0, "D6");
+}
+
+#[test]
+fn an_svg_flavour_wins_over_the_bitmap_beside_it() {
+    // SVG and PNG, no text: egui reports the pixels, and the vector
+    // flavour beside them is the picture that pastes.
+    let clipboard = FakeClipboard::default();
+    *clipboard.svg.borrow_mut() = Some(MOLECULE_SVG.as_bytes().to_vec());
+    let mut h = harness(clipboard.services());
+    h.state_mut().run("selection.set", json!({"cell": "C3"})).unwrap();
+    let image = egui::ColorImage::new([4, 3], vec![egui::Color32::from_rgb(200, 30, 30); 12]);
+    h.input_mut().events.push(Event::PasteImage(std::sync::Arc::new(image)));
+    h.run_steps(2);
+    assert_eq!(pictures(&h).len(), 1);
+    assert_eq!(pictures(&h)[0].3, "image/svg+xml", "the vector, not the pixels");
+}
+
+#[test]
+fn a_complete_svg_document_pasted_as_text_is_a_picture() {
+    // No SVG flavour the host can read: the markup itself, whole, is
+    // the graphic. A fragment of markup still pastes as text.
+    let mut h = harness(Services::default());
+    h.state_mut().run("selection.set", json!({"cell": "C5"})).unwrap();
+    h.input_mut().events.push(Event::Paste(MOLECULE_SVG.to_string()));
+    h.run_steps(2);
+    assert_eq!(pictures(&h).len(), 1, "{:?}", pictures(&h));
+    assert_eq!(pictures(&h)[0].3, "image/svg+xml");
+    h.state_mut().run("selection.set", json!({"cell": "E5"})).unwrap();
+    h.input_mut().events.push(Event::Paste("<svg><rect/>".into()));
+    h.run_steps(2);
+    assert_eq!(pictures(&h).len(), 1, "a fragment is not a picture");
+    assert_eq!(value_at(&h, "E5"), Some(Value::from("<svg><rect/>")));
+}
+
+#[test]
+fn own_object_copy_and_spent_cut_are_not_svg_pictures() {
+    // This window's object copy publishes SVG and names; Paste gives
+    // the objects, and after a cut has pasted, its graphic and names
+    // paste nothing again.
+    let clipboard = FakeClipboard::default();
+    let mut session = Session::new();
+    session.new_workbook();
+    let shape = session.execute("insert.shape", json!({"kind": "ellipse", "at": "B2", "width": 120, "height": 80})).unwrap()["shape"]
+        .as_u64()
+        .unwrap() as u32;
+    let mut h = crate::common::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(
+        |ui, app: &mut SheetApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        crate::common::prepare(SheetApp::new(session, clipboard.services())),
+    );
+    h.run_steps(4);
+    let shapes = |h: &Harness| h.state().session.doc().unwrap().wb.active().unwrap().shapes.len();
+    h.state_mut().selected_objects = vec![gridcraft_engine::model::ObjRef::new(gridcraft_engine::model::ObjKind::Shape, shape)];
+    h.input_mut().events.push(Event::Cut);
+    h.step();
+    assert_eq!(shapes(&h), 0);
+    let flavours = clipboard.published.borrow()[0].clone();
+    *clipboard.html.borrow_mut() = Some(flavours.html.clone());
+    *clipboard.svg.borrow_mut() = Some(flavours.svg.clone().into_bytes());
+    *clipboard.text.borrow_mut() = Some(flavours.text.clone());
+    h.input_mut().events.push(Event::Paste(flavours.text.clone()));
+    h.run_steps(2);
+    assert_eq!(shapes(&h), 1, "the cut pasted back as an object");
+    assert!(pictures(&h).is_empty(), "not as an SVG picture");
+    h.input_mut().events.push(Event::Paste(flavours.text.clone()));
+    h.run_steps(2);
+    assert_eq!(shapes(&h), 1, "the spent cut does not paste again");
+    assert!(pictures(&h).is_empty(), "its graphic does not paste as a picture either");
+    // Ribbon Paste with the names unreadable still pastes nothing: the
+    // spent cut's graphic is recognised by itself.
+    *clipboard.text.borrow_mut() = None;
+    h.state_mut().paste_from_clipboard();
+    h.run_steps(2);
+    assert_eq!(shapes(&h), 1);
+    assert!(pictures(&h).is_empty());
+}
+
+#[test]
+fn a_foreign_object_payload_wins_over_an_svg_flavour() {
+    let clipboard = FakeClipboard::default();
+    *clipboard.svg.borrow_mut() = Some(MOLECULE_SVG.as_bytes().to_vec());
+    let mut other = Session::new();
+    other.new_workbook();
+    let shape = other.execute("insert.shape", json!({"kind": "rectangle", "at": "D4"})).unwrap()["shape"].as_u64().unwrap();
+    other.execute("object.copy", json!({"kind": "shape", "id": shape})).unwrap();
+    let html = other.execute("object.copyExternal", json!({"text": "Rectangle 1"})).unwrap()["html"].as_str().unwrap().to_string();
+    *clipboard.html.borrow_mut() = Some(html);
+    *clipboard.text.borrow_mut() = Some("Rectangle 1".into());
+    let mut h = harness(clipboard.services());
+    h.state_mut().paste_external("Rectangle 1".into());
+    h.run_steps(2);
+    let sh = h.state().session.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sh.shapes.len(), 1, "the foreign object pasted");
+    assert!(sh.images.is_empty(), "not the SVG flavour as a picture");
+}
+
+#[test]
+fn paste_special_lists_the_formats_the_clipboard_holds() {
+    // A screenshot with an SVG flavour beside it: both formats listed,
+    // vector first and chosen by default; choosing the bitmap pastes
+    // the bitmap, and a format that has gone refuses instead of
+    // falling back.
+    let clipboard = FakeClipboard::default();
+    *clipboard.svg.borrow_mut() = Some(MOLECULE_SVG.as_bytes().to_vec());
+    *clipboard.image.borrow_mut() = Some(image::RgbaImage::from_pixel(5, 2, image::Rgba([0, 0, 255, 255])));
+    let mut h = harness(clipboard.services());
+    h.state_mut().run("selection.set", json!({"cell": "B2"})).unwrap();
+    h.state_mut().open_dialog("pasteSpecial", json!({}));
+    h.run_steps(3);
+    assert_eq!(h.state().dialog.as_ref().and_then(|d| d.values.get("what").cloned()), Some(json!("svgPicture")), "vector first, and the default");
+    assert!(h.query_by_label("Values (V)").is_none(), "a format list, not the cell choices");
+    assert!(h.query_by_label("Unicode text").is_none(), "no text on this clipboard, none listed");
+    h.get_by_label("Bitmap picture").click();
+    h.run_steps(2);
+    h.get_by_label_contains("OK").click();
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none());
+    assert_eq!(pictures(&h), vec![("B2".to_string(), 5.0, 2.0, "image/png".to_string())], "the bitmap chosen is the bitmap pasted");
+
+    // Again, accepting the SVG default.
+    h.state_mut().run("selection.set", json!({"cell": "D6"})).unwrap();
+    h.state_mut().open_dialog("pasteSpecial", json!({}));
+    h.run_steps(3);
+    h.get_by_label("SVG picture").click();
+    h.run_steps(2);
+    h.get_by_label_contains("OK").click();
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none());
+    assert_eq!(pictures(&h).len(), 2);
+    assert_eq!(pictures(&h)[1].3, "image/svg+xml");
+
+    // The clipboard moves on while the dialog is open: the chosen
+    // format refuses, the dialog stays, and nothing pastes.
+    h.state_mut().open_dialog("pasteSpecial", json!({}));
+    h.run_steps(3);
+    *clipboard.svg.borrow_mut() = None;
+    *clipboard.text.borrow_mut() = Some("words".into());
+    h.get_by_label_contains("OK").click();
+    h.run_steps(3);
+    assert!(h.state().dialog.is_some(), "refused, still open");
+    assert!(h.state().message.is_some(), "and told why: {:?}", h.state().message);
+    assert_eq!(pictures(&h).len(), 2, "no fallback paste");
+}
+
+#[test]
+fn paste_special_text_format_pastes_svg_markup_into_cells() {
+    // BKChem's copy: SVG flavour and its markup as text. Paste Special
+    // lists both, the picture first and chosen; choosing Unicode text
+    // is how the markup itself goes into the cells.
+    let clipboard = FakeClipboard::default();
+    *clipboard.svg.borrow_mut() = Some(MOLECULE_SVG.as_bytes().to_vec());
+    *clipboard.text.borrow_mut() = Some(MOLECULE_SVG.to_string());
+    let mut h = harness(clipboard.services());
+    h.state_mut().run("selection.set", json!({"cell": "B2"})).unwrap();
+    h.state_mut().open_dialog("pasteSpecial", json!({}));
+    h.run_steps(3);
+    assert_eq!(
+        h.state().dialog.as_ref().and_then(|d| d.values.get("what").cloned()),
+        Some(json!("svgPicture")),
+        "the graphic, not the text, is the default"
+    );
+    h.get_by_label("Unicode text").click();
+    h.run_steps(2);
+    h.get_by_label_contains("OK").click();
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none());
+    assert!(pictures(&h).is_empty(), "no picture: the text format was chosen");
+    // The markup in the cells, a line a row as text pastes.
+    assert_eq!(value_at(&h, "B2"), Some(Value::from(r#"<?xml version="1.0" encoding="UTF-8"?>"#)));
+    assert!(matches!(value_at(&h, "B3"), Some(Value::Text(t)) if t.starts_with("<svg ")), "{:?}", value_at(&h, "B3"));
+}
+
+#[test]
+fn paste_special_keeps_the_cell_choices_for_a_cell_copy() {
+    // Cells copied in GridCraft: Paste Special is the cell dialog,
+    // whatever graphic the system clipboard also holds.
+    let clipboard = FakeClipboard::default();
+    *clipboard.svg.borrow_mut() = Some(MOLECULE_SVG.as_bytes().to_vec());
+    let mut h = harness(clipboard.services());
+    h.state_mut().run("edit.copy", json!({"range": "A1:B2"})).unwrap();
+    h.state_mut().open_dialog("pasteSpecial", json!({}));
+    h.run_steps(3);
+    assert_eq!(h.state().dialog.as_ref().and_then(|d| d.values.get("what").cloned()), Some(json!("all")));
+    assert!(h.query_by_label("Values (V)").is_some(), "the cell choices");
+    assert!(h.query_by_label("SVG picture").is_none(), "no format list over a cell copy");
+}
+
+#[test]
+fn paste_special_lists_copied_objects_before_their_graphic() {
+    // Another GridCraft instance's objects, with an SVG flavour beside
+    // the payload: the objects are listed first and chosen, and the
+    // graphic is there to choose instead.
+    let clipboard = FakeClipboard::default();
+    *clipboard.svg.borrow_mut() = Some(MOLECULE_SVG.as_bytes().to_vec());
+    let mut other = Session::new();
+    other.new_workbook();
+    let shape = other.execute("insert.shape", json!({"kind": "rectangle", "at": "D4"})).unwrap()["shape"].as_u64().unwrap();
+    other.execute("object.copy", json!({"kind": "shape", "id": shape})).unwrap();
+    let html = other.execute("object.copyExternal", json!({"text": "Rectangle 1"})).unwrap()["html"].as_str().unwrap().to_string();
+    *clipboard.html.borrow_mut() = Some(html);
+    *clipboard.text.borrow_mut() = Some("Rectangle 1".into());
+    let mut h = harness(clipboard.services());
+    h.state_mut().open_dialog("pasteSpecial", json!({}));
+    h.run_steps(3);
+    assert_eq!(h.state().dialog.as_ref().and_then(|d| d.values.get("what").cloned()), Some(json!("objects")), "the objects first");
+    h.get_by_label("SVG picture").click();
+    h.run_steps(2);
+    h.get_by_label_contains("OK").click();
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none());
+    assert_eq!(pictures(&h).len(), 1, "the graphic chosen is the graphic pasted");
+    assert_eq!(h.state().session.doc().unwrap().wb.active().unwrap().shapes.len(), 0, "not the objects");
+}

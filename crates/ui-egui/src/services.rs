@@ -62,6 +62,13 @@ pub struct Services {
     /// Read the picture on the system clipboard for the ribbon and menu Paste commands when it
     /// holds no text (Cmd/Ctrl+V gets it from egui's `Event::PasteImage`).
     pub paste_image: Option<Box<dyn FnMut() -> Option<image::RgbaImage>>>,
+    /// Read the SVG flavour (`image/svg+xml`) of the system clipboard, for Paste: another
+    /// application's vector graphic (a molecule copied from BKChem) pastes as a picture, not
+    /// as its markup in cells. Only a host whose clipboard holds custom flavours can offer
+    /// it (Windows); elsewhere there is no service and a complete SVG document pasted as
+    /// text is still taken as a picture. Bytes past the engine's size cap may be returned
+    /// truncated to just past it, so Paste can refuse them by size.
+    pub paste_svg: Option<Box<dyn FnMut() -> Option<Vec<u8>>>>,
     /// Web: deliver a file to the user (name, bytes), reporting how
     /// delivery ended through the callback when one is given (a
     /// workbook save whose cut insertions claim their transfer only

@@ -19,7 +19,7 @@ impl SheetApp {
         let clip_before = self.session.object_clipboard.as_ref().map(|c| (c.copy_id(), c.is_cut()));
         let published_cut = match clip_before {
             Some((copy_id, true)) if self.object_clipboard_published && self.object_clipboard_id == Some(copy_id) => {
-                self.object_clipboard_text.clone().flatten().map(|names| (copy_id, names))
+                self.object_clipboard_text.clone().flatten().map(|names| (copy_id, names, self.object_clipboard_svg.flatten()))
             }
             _ => None,
         };
@@ -41,10 +41,11 @@ impl SheetApp {
             // The pending cut this command spent or suspended (a paste, a macro
             // running one, undoing the cut, redoing its paste): its published
             // names become the spent marker.
-            if let Some((copy_id, names)) = published_cut
+            if let Some((copy_id, names, svg)) = published_cut
                 && clip_after.map(|(id, _)| id) != Some(copy_id)
             {
                 self.spent_object_cut_text = Some(names);
+                self.spent_object_cut_svg = svg;
                 self.spent_object_cut_id = Some(copy_id);
             }
             // A cut pending again with the spent marker's identity (undoing its
@@ -56,6 +57,7 @@ impl SheetApp {
                 && self.spent_object_cut_text.is_some()
             {
                 self.object_clipboard_text = Some(self.spent_object_cut_text.take());
+                self.object_clipboard_svg = Some(self.spent_object_cut_svg.take());
                 self.spent_object_cut_id = None;
                 self.object_clipboard_published = true;
                 self.object_clipboard_image = Some(None);
@@ -70,6 +72,7 @@ impl SheetApp {
                 self.clipboard_text_at_copy = self.system_clipboard_text();
                 self.cut_text = if id == "edit.cut" { self.clipboard_text_at_copy.clone() } else { None };
                 self.spent_object_cut_text = None;
+                self.spent_object_cut_svg = None;
                 self.spent_object_cut_id = None;
                 self.forget_object_copy();
             } else if let Some((copy_id, true)) = clip_after

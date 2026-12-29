@@ -376,10 +376,19 @@ pub struct SheetApp {
     /// (`Some(None)` for no picture), set and cleared with `object_clipboard_text`: a different
     /// picture pasted since was copied elsewhere and wins over the objects.
     object_clipboard_image: Option<Option<app::clipboard::PictureFingerprint>>,
+    /// A hash of the SVG flavour the system clipboard held when objects were last copied
+    /// (`Some(None)` for no SVG flavour), set and cleared with `object_clipboard_text`: a
+    /// different SVG graphic copied elsewhere since wins over the objects, and the objects'
+    /// own published SVG flavour does not paste back as a picture.
+    object_clipboard_svg: Option<Option<u64>>,
     /// The object names a cut published to the system clipboard, kept after the cut pasted:
     /// the names are still there, and a second Paste must not write them into cells. Cleared
     /// by the next copy.
     spent_object_cut_text: Option<String>,
+    /// A hash of the SVG flavour that cut published, kept with its names: a Paste that
+    /// finds only the graphic (its names text unread) must not paste the spent cut again
+    /// as a picture.
+    spent_object_cut_svg: Option<u64>,
     /// The copy identity `spent_object_cut_text` belongs to, and the one
     /// `object_clipboard_text` was noted or published for: a marker is only ever
     /// restored for the very transfer that left it, never assigned to a different

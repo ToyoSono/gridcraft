@@ -44,3 +44,29 @@ pub fn copy_objects(flavours: &ObjectFlavours) -> Result<(), String> {
     }
     raw::set_string_with(&flavours.text, NoClear).map_err(|e| e.to_string())
 }
+
+/// Largest SVG flavour read, matching the engine's cap for a pasted SVG
+/// picture. A larger flavour is read only just past the cap, so Paste
+/// refuses it by size instead of pasting its markup as text.
+const MAX_SVG_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads the `image/svg+xml` flavour another application published (a
+/// molecule copied from BKChem, say), or `None` when the clipboard holds
+/// none. The size is checked before anything is allocated for it:
+/// clipboard-win's `get_vec` would reserve whatever size the clipboard
+/// claims. A trailing NUL, which some publishers add, is dropped.
+pub fn paste_svg() -> Option<Vec<u8>> {
+    let format = clipboard_win::register_format("image/svg+xml")?;
+    let _clipboard = clipboard_win::Clipboard::new_attempts(10).ok()?;
+    if !raw::is_format_avail(format.get()) {
+        return None;
+    }
+    let size = raw::size(format.get())?.get();
+    let mut svg = vec![0u8; size.min(MAX_SVG_BYTES + 1)];
+    let read = raw::get(format.get(), &mut svg).ok()?;
+    svg.truncate(read);
+    while svg.last() == Some(&0) {
+        svg.pop();
+    }
+    (!svg.is_empty()).then_some(svg)
+}

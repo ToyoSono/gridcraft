@@ -450,7 +450,16 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
                     }
                     let params = crate::dialogs::build_params(&d);
                     let home = app.ui_window();
-                    let r = d.validate_page_setup_target(app).and_then(|()| app.run(cmd, params));
+                    // Paste Special's format list, as OK in the window.
+                    let format = (d.name == "pasteSpecial")
+                        .then(|| d.values.get("what").and_then(Json::as_str))
+                        .flatten()
+                        .filter(|what| matches!(*what, "objects" | "svgPicture" | "bitmapPicture" | "text" | ""))
+                        .map(str::to_string);
+                    let r = match format {
+                        Some(what) => app.paste_special_format(&what).map(|()| Json::Null),
+                        None => d.validate_page_setup_target(app).and_then(|()| app.run(cmd, params)),
+                    };
                     if r.is_err() {
                         app.return_dialog(home, d);
                     }

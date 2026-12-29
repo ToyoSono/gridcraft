@@ -174,6 +174,26 @@ fn command_error(app: &mut SheetApp, d: &mut Dialog, e: String) {
     }
 }
 
+/// OK in Paste Special's format list: the format chosen is read
+/// from the system clipboard by the UI, not by the engine command, and a
+/// refusal (the format is no longer there, or not what it claims) is
+/// shown with the dialog left open. `Some(true)` when it pasted,
+/// `Some(false)` when it refused, `None` when the choice was not graphic.
+fn confirm_paste_special_format(app: &mut SheetApp, d: &Dialog) -> Option<bool> {
+    if d.name != "pasteSpecial" {
+        return None;
+    }
+    let what =
+        d.values.get("what").and_then(Json::as_str).filter(|what| matches!(*what, "objects" | "svgPicture" | "bitmapPicture" | "text" | ""))?;
+    match app.paste_special_format(what) {
+        Ok(()) => Some(true),
+        Err(e) => {
+            app.message = Some((d.title.clone(), crate::clean_error(&e)));
+            Some(false)
+        }
+    }
+}
+
 /// Takes and draws the active dialog, dispatches its body by name, consumes picture-inbox results, runs OK/confirm commands, handles Esc/close and restores the back-dialog stack.
 pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
     let Some(mut d) = app.dialog.take() else { return };
@@ -511,6 +531,11 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         // be shown again (a text-box draft on the picked sheet could not be saved), the command
         // would read them against the wrong sheet, so it doesn't run and the dialog stays.
         app.message = Some((d.title.clone(), crate::clean_error(&e)));
+        confirm = false;
+    }
+    if confirm && let Some(pasted) = confirm_paste_special_format(app, &d) {
+        // Pasted, or refused with the reason shown and the dialog open.
+        open = !pasted;
         confirm = false;
     }
     if confirm && let Some(cmd) = d.command {

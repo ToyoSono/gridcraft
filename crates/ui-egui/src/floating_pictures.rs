@@ -120,8 +120,13 @@ fn texture_side(want: u32, gpu_max: usize) -> u32 {
 }
 
 /// Decodes a picture to fit a `side` × `side` square, and says whether that is the whole picture
-/// (it was no larger, or `side` is as large as a texture may be).
+/// (it was no larger, or `side` is as large as a texture may be). An SVG picture is
+/// rasterised at that size and is never the whole picture short of the largest texture:
+/// drawn larger, it is rasterised again, so it stays sharp at every zoom.
 fn decode(data: &[u8], side: u32) -> Option<(egui::ColorImage, bool)> {
+    if std::str::from_utf8(data).is_ok_and(gridcraft_engine::svg_picture::is_svg_document) {
+        return decode_svg(data, side);
+    }
     let format = image::guess_format(data).ok()?;
     let (w, h) = image::ImageReader::with_format(Cursor::new(data), format).into_dimensions().ok()?;
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || u64::from(w) * u64::from(h) > MAX_PIXELS {
@@ -140,6 +145,64 @@ fn decode(data: &[u8], side: u32) -> Option<(egui::ColorImage, bool)> {
     }
     let rgba = picture.into_rgba8();
     Some((egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()), complete))
+}
+
+/// The fonts SVG text is drawn with: the system's, loaded once. A pasted
+/// molecule's atom labels name a common family (Arial, Helvetica…), and
+/// without the system fonts they would not draw at all.
+fn svg_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
+    static FONTDB: std::sync::OnceLock<Arc<resvg::usvg::fontdb::Database>> = std::sync::OnceLock::new();
+    FONTDB
+        .get_or_init(|| {
+            let mut db = resvg::usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            Arc::new(db)
+        })
+        .clone()
+}
+
+/// Rasterises an SVG picture to fit a `side` × `side` square, keeping its
+/// aspect, on transparency. The bytes are untrusted however they arrived
+/// (a paste is validated before it is stored; a workbook file's picture
+/// was not), so the same validation applies here, and embedded images
+/// resolve only from `data:` URLs — usvg's default resolver would read
+/// local files named by the drawing.
+fn decode_svg(data: &[u8], side: u32) -> Option<(egui::ColorImage, bool)> {
+    gridcraft_engine::svg_picture::validate_svg(data).ok()?;
+    let options = resvg::usvg::Options {
+        fontdb: svg_fontdb(),
+        image_href_resolver: resvg::usvg::ImageHrefResolver {
+            resolve_data: resvg::usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..Default::default()
+    };
+    let tree = resvg::usvg::Tree::from_data(data, &options).ok()?;
+    let size = tree.size();
+    if !(size.width() > 0.0 && size.height() > 0.0) {
+        return None;
+    }
+    let scale = (side as f32 / size.width().max(size.height())).min(MAX_TEXTURE_SIDE as f32 / size.width().max(size.height()));
+    let width = ((size.width() * scale).round() as u32).clamp(1, MAX_TEXTURE_SIDE);
+    let height = ((size.height() * scale).round() as u32).clamp(1, MAX_TEXTURE_SIDE);
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return None;
+    }
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
+    // The drawing fills the pixmap exactly, whatever rounding did to the
+    // aspect: the texture is stretched over the picture's rect anyway.
+    let transform = resvg::tiny_skia::Transform::from_scale(width as f32 / size.width(), height as f32 / size.height());
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    // tiny-skia holds premultiplied colours; egui's are straight.
+    let rgba: Vec<u8> = pixmap
+        .pixels()
+        .iter()
+        .flat_map(|pixel| {
+            let c = pixel.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect();
+    Some((egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba), side >= MAX_TEXTURE_SIDE))
 }
 
 /// Returns the context-local shared cache of floating-picture textures.
@@ -278,6 +341,29 @@ mod tests {
         assert_eq!(image::ImageReader::with_format(Cursor::new(&huge), image::ImageFormat::Png).into_dimensions().unwrap(), (20_000, 20_000));
         assert!(decode(&huge, 64).is_none());
         assert!(decode(&png(4, 2, [255, 0, 0, 255]), 64).is_some_and(|(i, complete)| i.size == [4, 2] && complete));
+    }
+
+    #[test]
+    fn svg_pictures_rasterise_at_the_size_drawn_and_again_larger() {
+        let ctx = egui::Context::default();
+        let mut cache = Cache::default();
+        // A molecule-like drawing: lines and a label on transparency.
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="18.52539mm" height="20.64258mm" viewBox="0 0 70 78"><rect x="0" y="0" width="70" height="78" fill="#ff0000"/></svg>"##;
+        let small = cache.texture(&ctx, key(1, 1, svg), svg, 70).unwrap();
+        assert_eq!(small.size(), [86, 96], "drawn 70 px long: rasterised for the 96 tier, aspect kept");
+        assert_eq!(cache.texture(&ctx, key(1, 1, svg), svg, 90).unwrap().id(), small.id(), "still within its tier");
+        let larger = cache.texture(&ctx, key(1, 1, svg), svg, 700).unwrap();
+        assert_eq!(larger.size(), [689, 768], "drawn larger: rasterised again, not stretched");
+        // The red fills it, opaque, with no placeholder grey.
+        let (image, complete) = decode(svg, 70).unwrap();
+        assert!(!complete, "an SVG is never complete short of the largest texture");
+        assert_eq!(image.pixels[0], egui::Color32::from_rgb(255, 0, 0));
+        // A drawing that reaches outside itself is refused, as at paste.
+        let external =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="file:///etc/passwd" width="10" height="10"/></svg>"#;
+        assert!(decode(external, 64).is_none());
+        let script = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><script>alert(1)</script></svg>"#;
+        assert!(decode(script, 64).is_none());
     }
 
     fn crc32(bytes: &[u8]) -> u32 {

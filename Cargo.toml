@@ -84,6 +84,11 @@ sha2 = { version = "0.11", default-features = false }
 # Verifying SHA-1 iterated protection hashes (`crates/model/src/password.rs`).
 sha1 = { version = "0.11", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# SVG pictures (pasted from another application) drawn as textures: resvg
+# rasterises them at the size drawn, so zooming re-rasterises instead of
+# stretching pixels. Already in the tree through craft-svg; Apache-2.0 OR
+# MIT. No svgz: a pasted picture is plain SVG text, validated as such.
+resvg = { version = "0.48", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 
 # equations: RaTeX (MIT) lays LaTeX out as positioned glyphs, rules and paths. Exact pins: it is
 # young (0.1.x), and the gate recorded in docs/decisions.md vetted this release.

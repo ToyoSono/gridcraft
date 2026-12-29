@@ -64,10 +64,24 @@ pub(super) fn insert_picture(s: &mut Session, p: &Json) -> Result<Json> {
     if data.len() > 64 * 1024 * 1024 {
         return Err(bad("insert.picture", "image larger than 64 MB"));
     }
-    let mime = str_param(p, "mime")
-        .map(str::to_string)
-        .unwrap_or_else(|| if data.starts_with(&[0x89, b'P', b'N', b'G']) { "image/png".into() } else { "image/jpeg".into() });
-    let (w, h) = crate::io::image_size(&data).unwrap_or((320, 240));
+    // An SVG picture (pasted from another application, or inserted by
+    // name): the bytes are untrusted and stored as they arrived, so they
+    // are validated first, and the placed size is the drawing's own —
+    // millimetres at their true physical size. The content decides, not
+    // the caller's mime: SVG bytes under a raster mime would be a broken
+    // picture, and a raster under the SVG mime is refused, not stored.
+    let claimed_svg = str_param(p, "mime").is_some_and(|m| m.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("image/svg+xml"));
+    let svg_text = std::str::from_utf8(&data).ok().filter(|text| crate::svg_picture::is_svg_document(text));
+    let (mime, natural) = if svg_text.is_some() || claimed_svg {
+        let size = crate::svg_picture::validate_svg(&data).map_err(|e| bad("insert.picture", e))?;
+        ("image/svg+xml".to_string(), size)
+    } else {
+        let mime = str_param(p, "mime")
+            .map(str::to_string)
+            .unwrap_or_else(|| if data.starts_with(&[0x89, b'P', b'N', b'G']) { "image/png".into() } else { "image/jpeg".into() });
+        let (w, h) = crate::io::image_size(&data).unwrap_or((320, 240));
+        (mime, (w as f32, h as f32))
+    };
     let d = s.doc()?;
     // Sheet protection locks drawing objects, as for a text box's text.
     if d.wb.active().is_some_and(|sh| sh.is_protected()) {
@@ -75,15 +89,17 @@ pub(super) fn insert_picture(s: &mut Session, p: &Json) -> Result<Json> {
     }
     let id = s.next_object_id();
     let at = cell_param(s, p, "at")?.unwrap_or(d.selection.active);
-    let scale = (640.0 / w.max(1) as f32).min(1.0);
+    // Placed at its natural size, shrunk to fit 640 points wide and
+    // never enlarged, as a raster picture is.
+    let scale = (640.0 / natural.0.max(1.0)).min(1.0);
     let img = Image {
         id,
         anchor: Anchor {
             cell: at,
             dx: 0.0,
             dy: 0.0,
-            width: f64_param(p, "width").map(|v| v as f32).unwrap_or(w as f32 * scale),
-            height: f64_param(p, "height").map(|v| v as f32).unwrap_or(h as f32 * scale),
+            width: f64_param(p, "width").map(|v| v as f32).unwrap_or(natural.0 * scale),
+            height: f64_param(p, "height").map(|v| v as f32).unwrap_or(natural.1 * scale),
             // Excel inserts pictures as "Move but don't size with cells" (`editAs="oneCell"`).
             mode: anchor_mode_param(p).unwrap_or(gridcraft_model::AnchorMode::MoveOnly),
         },

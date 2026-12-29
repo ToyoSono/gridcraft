@@ -19,6 +19,7 @@ impl SheetApp {
         // The system clipboard gets this copy, so its text decides what Paste pastes.
         self.clipboard_text_at_copy = None;
         self.spent_object_cut_text = None;
+        self.spent_object_cut_svg = None;
         self.spent_object_cut_id = None;
         self.forget_object_copy();
         self.cut_text = (command == "edit.cut").then(|| text.replace("\r\n", "\n"));
@@ -62,6 +63,7 @@ impl SheetApp {
                     self.object_clipboard_image = Some(None);
                     self.object_clipboard_id = self.session.object_clipboard.as_ref().map(|c| c.copy_id());
                     self.spent_object_cut_text = None;
+                    self.spent_object_cut_svg = None;
                     self.spent_object_cut_id = None;
                 }
                 if cut {
@@ -78,6 +80,9 @@ impl SheetApp {
     /// copy from another instance's.
     fn publish_object_copy(&mut self, ctx: &egui::Context, names: &str) {
         self.object_external_token = None;
+        // Until the flavours land, the clipboard holds no SVG of this copy:
+        // every fallback below replaces it with HTML or the names alone.
+        self.object_clipboard_svg = Some(None);
         if self.services.copy_objects.is_none() && self.services.copy_html.is_none() {
             ctx.copy_text(names.to_string());
             return;
@@ -102,6 +107,10 @@ impl SheetApp {
             match copy_objects(&flavours) {
                 Ok(()) => {
                     self.object_external_token = token;
+                    // The SVG flavour now on the clipboard is this copy's
+                    // own graphic: Paste must give the objects, not a
+                    // picture of them.
+                    self.object_clipboard_svg = Some((!flavours.svg.is_empty()).then(|| svg_hash(flavours.svg.as_bytes())));
                     return;
                 }
                 Err(error) => log::warn!("object clipboard flavours unavailable; copying HTML and names: {error}"),
@@ -146,6 +155,9 @@ impl SheetApp {
                 if let Some(text) = text {
                     self.object_clipboard_text = Some(Some(text));
                 }
+                // The SVG flavour beside the payload is this copy's
+                // graphic, as when this window published it.
+                self.object_clipboard_svg = Some(self.clipboard_svg().as_deref().map(svg_hash));
             }
             Err(e) => self.alert(e),
         }
@@ -208,8 +220,10 @@ impl SheetApp {
         self.object_clipboard_text = Some(self.system_clipboard_text());
         self.object_clipboard_published = false;
         self.object_clipboard_image = Some(self.services.paste_image.as_mut().and_then(|read| read()).map(|image| picture_fingerprint(&image)));
+        self.object_clipboard_svg = Some(self.clipboard_svg().as_deref().map(svg_hash));
         self.object_clipboard_id = self.session.object_clipboard.as_ref().map(|c| c.copy_id());
         self.spent_object_cut_text = None;
+        self.spent_object_cut_svg = None;
         self.spent_object_cut_id = None;
         self.clipboard_text_at_copy = None;
         self.cut_text = None;
@@ -221,6 +235,7 @@ impl SheetApp {
         self.object_clipboard_text = None;
         self.object_clipboard_published = false;
         self.object_clipboard_image = None;
+        self.object_clipboard_svg = None;
         self.object_clipboard_id = None;
         self.object_external_token = None;
         // The suspended cut goes too: whatever replaced this copy replaced it as
@@ -249,6 +264,167 @@ impl SheetApp {
         }
     }
 
+    /// The SVG flavour on the system clipboard, when the host can read
+    /// it and it holds something.
+    fn clipboard_svg(&mut self) -> Option<Vec<u8>> {
+        self.services.paste_svg.as_mut().and_then(|read| read()).filter(|svg| !svg.is_empty())
+    }
+
+    /// Pastes an SVG graphic from the system clipboard as a floating
+    /// picture at the active cell, selected, as Excel pastes a picture.
+    /// The copy that brought it replaced whatever GridCraft had copied,
+    /// so the internal clipboards are forgotten whether or not the
+    /// graphic itself is accepted.
+    fn paste_svg_picture(&mut self, svg: Vec<u8>) {
+        if let Err(e) = self.try_paste_svg_picture(svg) {
+            self.alert(e);
+        }
+    }
+
+    fn try_paste_svg_picture(&mut self, svg: Vec<u8>) -> Result<(), String> {
+        self.forget_external_copy_state();
+        if svg.len() > gridcraft_engine::svg_picture::MAX_SVG_BYTES {
+            return Err(format!(
+                "The SVG picture on the clipboard is larger than {} MiB and can't be pasted.",
+                gridcraft_engine::svg_picture::MAX_SVG_BYTES / (1024 * 1024)
+            ));
+        }
+        let reply = self.run("insert.picture", json!({"base64": gridcraft_engine::io::base64_encode(&svg), "mime": "image/svg+xml"}))?;
+        self.select_object_id(reply.get("image").and_then(Json::as_u64).and_then(|id| u32::try_from(id).ok()));
+        Ok(())
+    }
+
+    /// The formats Paste Special lists for what is on the system
+    /// clipboard now, as Excel lists them for a copy that is not cells:
+    /// copied objects, then the vector picture, the bitmap picture and
+    /// the text, each only when the clipboard actually holds it, so the
+    /// first is the default and a graphic beats its own markup. The
+    /// probe only reads; choosing a format reads it again and refuses
+    /// when it is no longer there or not what it claims to be. A spent
+    /// cut's names and graphic list nothing: they paste nothing.
+    pub(crate) fn paste_special_formats(&mut self) -> Vec<(&'static str, &'static str)> {
+        let foreign = self.foreign_object_html().is_some();
+        let text = self.system_clipboard_text();
+        if text.as_deref().is_some_and(|text| Self::same_clipboard_text(Some(text), self.spent_object_cut_text.as_deref())) {
+            return Vec::new();
+        }
+        let svg = self.clipboard_svg();
+        if text.is_none() && svg.as_deref().is_some_and(|svg| self.svg_is_spent_cut(svg)) {
+            return Vec::new();
+        }
+        let objects = foreign
+            || self.object_copy_is_current(text.as_deref())
+            || (text.is_none()
+                && self.session.object_clipboard.is_some()
+                && svg.as_deref().is_some_and(|svg| self.svg_was_at_object_copy(svg) == Some(true)));
+        let svg_picture = svg.is_some() || text.as_deref().is_some_and(gridcraft_engine::svg_picture::is_complete_svg_document);
+        let bitmap = self.services.paste_image.as_mut().is_some_and(|read| read().is_some());
+        let mut formats = Vec::new();
+        if objects {
+            formats.push(("objects", "GridCraft objects"));
+        }
+        if svg_picture {
+            formats.push(("svgPicture", "SVG picture"));
+        }
+        if bitmap {
+            formats.push(("bitmapPicture", "Bitmap picture"));
+        }
+        if text.is_some_and(|text| !text.is_empty()) {
+            formats.push(("text", "Unicode text"));
+        }
+        formats
+    }
+
+    /// Paste Special's format list (`objects`, `svgPicture`,
+    /// `bitmapPicture`, `text`): the format chosen, read from the
+    /// clipboard again at paste time and validated, with no fallback
+    /// to another format — a clipboard that moved on since the dialog
+    /// opened refuses, as Excel's list would no longer offer it.
+    /// Choosing a format is explicit, so this window's own object copy
+    /// pastes as the graphic or the names text chosen when that is
+    /// what was chosen, and SVG markup chosen as text goes into the
+    /// cells as markup.
+    pub fn paste_special_format(&mut self, what: &str) -> Result<(), String> {
+        match what {
+            "objects" => {
+                if let Some(html) = self.foreign_object_html() {
+                    let text = self.system_clipboard_text();
+                    self.paste_external_objects(html, text);
+                    return Ok(());
+                }
+                let text = self.system_clipboard_text();
+                let svg = self.clipboard_svg();
+                let current = self.object_copy_is_current(text.as_deref())
+                    || (text.is_none()
+                        && self.session.object_clipboard.is_some()
+                        && svg.as_deref().is_some_and(|svg| self.svg_was_at_object_copy(svg) == Some(true)));
+                if !current {
+                    return Err("There are no copied objects on the clipboard to paste.".into());
+                }
+                self.paste_objects();
+                Ok(())
+            }
+            "svgPicture" => {
+                let svg = match self.clipboard_svg() {
+                    Some(svg) => svg,
+                    None => self
+                        .system_clipboard_text()
+                        .filter(|text| gridcraft_engine::svg_picture::is_complete_svg_document(text))
+                        .map(String::into_bytes)
+                        .ok_or("There's no SVG picture on the clipboard to paste.")?,
+                };
+                gridcraft_engine::svg_picture::validate_svg(&svg)?;
+                self.try_paste_svg_picture(svg)
+            }
+            "bitmapPicture" => {
+                let image =
+                    self.services.paste_image.as_mut().and_then(|read| read()).ok_or("There's no bitmap picture on the clipboard to paste.")?;
+                self.forget_external_copy_state();
+                self.try_paste_picture(image)
+            }
+            "text" => {
+                let text = self.system_clipboard_text().filter(|text| !text.is_empty()).ok_or("There's no text on the clipboard to paste.")?;
+                // A spent cut's names are not text to paste again, even
+                // chosen as text: the cut pasted once.
+                if Self::same_clipboard_text(Some(&text), self.spent_object_cut_text.as_deref())
+                    || (self.session.clipboard.is_none() && Self::same_clipboard_text(Some(&text), self.cut_text.as_deref()))
+                {
+                    return Err("Nothing to paste.".into());
+                }
+                self.forget_external_copy_state();
+                self.run("edit.paste", json!({ "text": text })).map(|_| ())
+            }
+            _ => Err("Nothing to paste.".into()),
+        }
+    }
+
+    /// An external copy pasted in a chosen format replaced whatever
+    /// GridCraft had copied, as an ordinary external paste does.
+    fn forget_external_copy_state(&mut self) {
+        self.forget_object_copy();
+        self.session.clipboard = None;
+        self.session.note_clipboard_replaced();
+        self.spent_object_cut_text = None;
+        self.spent_object_cut_svg = None;
+        self.spent_object_cut_id = None;
+        self.cut_text = None;
+        self.clipboard_text_at_copy = None;
+    }
+
+    /// Whether `svg` is the graphic a spent object cut published: its
+    /// names are still on the clipboard too, and neither pastes again.
+    fn svg_is_spent_cut(&self, svg: &[u8]) -> bool {
+        self.spent_object_cut_svg == Some(svg_hash(svg))
+    }
+
+    /// Whether `svg` is the graphic that was on the clipboard when the
+    /// objects were copied (their own published flavour, or one already
+    /// there when a script copied): the object copy is the newer one.
+    /// `None` when no note was taken for this copy.
+    fn svg_was_at_object_copy(&self, svg: &[u8]) -> Option<bool> {
+        self.object_clipboard_svg.as_ref().map(|at_copy| *at_copy == Some(svg_hash(svg)))
+    }
+
     /// Paste text that came from the system clipboard (Cmd/Ctrl+V, or the ribbon and menu Paste),
     /// with the clipboard's HTML flavour when the host can read it.
     ///
@@ -271,9 +447,17 @@ impl SheetApp {
         if self.session.object_clipboard.is_some() {
             self.forget_object_copy();
         }
-        // The names a spent object cut published are not cell text to paste.
+        // The names a spent object cut published are not cell text to paste,
+        // and the graphic beside them is not a picture to paste either.
         if Self::same_clipboard_text(Some(&text), self.spent_object_cut_text.as_deref()) {
             return self.run_or_alert("edit.paste", json!({}));
+        }
+        // An SVG flavour beside the text is the copy's graphic (a molecule
+        // from BKChem, say): it pastes as a picture, not as markup in
+        // cells, and wins over the HTML flavour too. This window's own
+        // object copy was told apart above by its names text.
+        if let Some(svg) = self.clipboard_svg() {
+            return self.paste_svg_picture(svg);
         }
         if Self::same_clipboard_text(Some(&text), self.cut_text.as_deref()) {
             if self.session.clipboard.is_none() {
@@ -281,6 +465,14 @@ impl SheetApp {
             }
         } else {
             self.cut_text = None;
+            // No SVG flavour the host could read (or none was published),
+            // but the text itself is a complete SVG document: that is a
+            // graphic copied as markup, and it pastes as a picture.
+            // Pasting SVG code into cells stays possible through Paste
+            // Special's Unicode text format.
+            if gridcraft_engine::svg_picture::is_complete_svg_document(&text) {
+                return self.paste_svg_picture(text.into_bytes());
+            }
         }
         let html = self.services.paste_html.as_mut().and_then(|read| read());
         let params = match html {
@@ -302,12 +494,36 @@ impl SheetApp {
         }
         // A host that cannot read the clipboard at all (the web) cannot say the copy moved
         // on, so the internal object clipboard is what Paste has.
-        if self.services.paste_text.is_none() && self.services.paste_image.is_none() && self.session.object_clipboard.is_some() {
+        if self.services.paste_text.is_none()
+            && self.services.paste_image.is_none()
+            && self.services.paste_svg.is_none()
+            && self.session.object_clipboard.is_some()
+        {
             return self.paste_objects();
         }
-        match self.system_clipboard_text() {
-            Some(text) if self.object_copy_is_current(Some(&text)) => self.paste_objects(),
-            Some(text) if Self::same_clipboard_text(Some(&text), self.spent_object_cut_text.as_deref()) => self.run_or_alert("edit.paste", json!({})),
+        let text = self.system_clipboard_text();
+        if text.as_deref().is_some_and(|text| self.object_copy_is_current(Some(text))) {
+            return self.paste_objects();
+        }
+        if text.as_deref().is_some_and(|text| Self::same_clipboard_text(Some(text), self.spent_object_cut_text.as_deref())) {
+            return self.run_or_alert("edit.paste", json!({}));
+        }
+        // An SVG flavour is the copy's graphic and pastes as a picture,
+        // ahead of its text, its HTML and any PNG beside it: the vector
+        // is the better picture. With text beside it, this window's own
+        // object copy was told apart by its names above; with no text,
+        // the graphic that was there at the object copy still means the
+        // objects, and a spent cut's graphic pastes nothing.
+        if let Some(svg) = self.clipboard_svg() {
+            if text.is_none() && self.svg_is_spent_cut(&svg) {
+                return self.run_or_alert("edit.paste", json!({}));
+            }
+            if text.is_none() && self.session.object_clipboard.is_some() && self.svg_was_at_object_copy(&svg) == Some(true) {
+                return self.paste_objects();
+            }
+            return self.paste_svg_picture(svg);
+        }
+        match text {
             Some(text) if self.session.clipboard.is_none() || self.clipboard_text_at_copy.as_ref() != Some(&text) => self.paste_external(text),
             Some(_) => self.run_or_alert("edit.paste", json!({})),
             None => match self.services.paste_image.as_mut().and_then(|read| read()) {
@@ -349,10 +565,16 @@ impl SheetApp {
     /// Paste a picture from the system clipboard (a screenshot, an image copied in a browser) as
     /// a floating picture whose top-left corner is the active cell, as Excel does.
     pub fn paste_picture(&mut self, image: image::RgbaImage) {
-        match encode_png(&image) {
-            Ok(png) => self.run_or_alert("insert.picture", json!({"base64": gridcraft_engine::io::base64_encode(&png), "mime": "image/png"})),
-            Err(e) => self.alert(e),
+        if let Err(e) = self.try_paste_picture(image) {
+            self.alert(e);
         }
+    }
+
+    fn try_paste_picture(&mut self, image: image::RgbaImage) -> Result<(), String> {
+        let png = encode_png(&image)?;
+        let reply = self.run("insert.picture", json!({"base64": gridcraft_engine::io::base64_encode(&png), "mime": "image/png"}))?;
+        self.select_object_id(reply.get("image").and_then(Json::as_u64).and_then(|id| u32::try_from(id).ok()));
+        Ok(())
     }
 
     /// Cmd/Ctrl+V with a picture and no text on the clipboard (egui's `Event::PasteImage`).
@@ -362,6 +584,22 @@ impl SheetApp {
         if let Some(html) = self.foreign_object_html() {
             return self.paste_external_objects(html, None);
         }
+        // An SVG flavour beside the pixels is the same copy as a vector
+        // graphic, and the vector pastes. This window's own object copy
+        // is told apart by the graphic noted when it was copied; with no
+        // note, the picture fingerprint below decides, as it did.
+        let svg = self.clipboard_svg();
+        if let Some(svg) = &svg {
+            if self.svg_is_spent_cut(svg) {
+                return self.run_or_alert("edit.paste", json!({}));
+            }
+            match self.svg_was_at_object_copy(svg) {
+                Some(true) if self.session.object_clipboard.is_some() => return self.paste_objects(),
+                Some(_) => return self.paste_svg_picture(svg.clone()),
+                None if self.session.object_clipboard.is_none() => return self.paste_svg_picture(svg.clone()),
+                None => {}
+            }
+        }
         // A picture with no text, when the clipboard held text or no picture at the object
         // copy, was copied elsewhere since and wins; otherwise the objects paste.
         if self.session.object_clipboard.is_some() {
@@ -370,6 +608,9 @@ impl SheetApp {
                 .as_ref()
                 .is_some_and(|at_copy| !at_copy.as_ref().is_some_and(|f| f.matches(&color_picture_fingerprint(image))));
             if picture_is_newer {
+                if let Some(svg) = svg {
+                    return self.paste_svg_picture(svg);
+                }
                 self.forget_object_copy();
             } else {
                 return self.paste_objects();
@@ -405,6 +646,17 @@ impl SheetApp {
             _ => false,
         }
     }
+}
+
+/// A hash of an SVG flavour's bytes, to tell the graphic that was on
+/// the clipboard when objects were copied from one copied since.
+fn svg_hash(svg: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ svg.len() as u64;
+    for byte in svg {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// Largest clipboard picture pasted, per side and in total (an 8K screenshot fits).
