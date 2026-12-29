@@ -185,3 +185,11 @@ pub(super) fn chart_design(app: &mut SheetApp, ui: &mut Ui) {
         app.selected_objects.clear();
     }
 }
+
+/// Draws the Shape Format tab shown while shapes or pictures are selected: the Format
+/// pane entry (the pane itself holds the properties).
+pub(super) fn shape_format(app: &mut SheetApp, ui: &mut Ui) {
+    if big_button(ui, Icon::Settings, "Format\nPane", "Format shape or picture pane", false).clicked() {
+        app.grid.pane = Some("formatObject".into());
+    }
+}

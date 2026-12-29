@@ -413,6 +413,9 @@ fn sample() -> Workbook {
         data: png.into(),
         mime: "image/png".into(),
         alt: "Logo \"x\"".into(),
+        name: "Logo".into(),
+        line: Some(Color::Rgb(0xFF0000)),
+        line_width_pt: Some(1.5),
     });
     s.shapes.push(Shape {
         math: Default::default(),
@@ -422,7 +425,7 @@ fn sample() -> Workbook {
         fill: Color::Rgb(0x4472C4),
         line: Color::Rgb(0x000000),
         text: "Hi\nthere".into(),
-        format: ShapeFormat { line_width_pt: Some(0.75), ..Default::default() },
+        format: ShapeFormat { name: "My Ellipse".into(), line_width_pt: Some(0.75), ..Default::default() },
         rotation: 30.0,
     });
     s.shapes.push(Shape {

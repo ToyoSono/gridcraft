@@ -382,7 +382,7 @@ pub struct GridState {
     /// The open dropdown's entries, read once for the workbook, sheet and cell they came from, so
     /// an open list doesn't read its source again every frame.
     pub list_picker_items: Option<ListPickerItems>,
-    /// Open task pane: comments, watch, selection, formatChart.
+    /// Open task pane: comments, watch, selection, formatChart, formatObject.
     pub pane: Option<String>,
     /// Ink stroke being drawn (sheet points).
     pub ink: Vec<[f32; 2]>,

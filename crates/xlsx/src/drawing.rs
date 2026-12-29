@@ -32,6 +32,17 @@ fn emu_to_px(v: i64) -> f32 {
     (v as f64 / EMU_PER_PX).clamp(-1e7, 1e7) as f32
 }
 
+/// A drawing object's saved name as a custom name: the positional names the writer
+/// generates (`Shape 3`, `Picture 3`) are the default, not a name the user chose, so
+/// they read back as empty and the object keeps its default name.
+fn custom_name(name: Option<&str>) -> String {
+    let name = name.unwrap_or("").trim();
+    let generated = ["Shape ", "Picture "]
+        .iter()
+        .any(|prefix| name.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())));
+    if generated { String::new() } else { name.to_string() }
+}
+
 pub(crate) fn marker(e: &El) -> (CellRef, f32, f32) {
     let num = |n: &str| e.child(n).and_then(|c| c.text.trim().parse::<i64>().ok());
     let col = num("col").unwrap_or(0).clamp(0, MAX_COLS as i64 - 1) as u32;
@@ -223,8 +234,12 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(
                         continue;
                     };
                     let alt = obj.path(&["nvPicPr", "cNvPr"]).and_then(|c| c.attr("descr")).unwrap_or("").to_string();
+                    let name = custom_name(obj.path(&["nvPicPr", "cNvPr"]).and_then(|c| c.attr("name")));
+                    // The picture border: `a:ln` in its `spPr`, as a shape's outline.
+                    let border = outline::read(obj.path(&["spPr", "ln"]), None, cx.shape_outline_theme.as_ref());
+                    let (line, line_width_pt) = if border.no_line { (None, None) } else { (Some(border.color), border.width_pt) };
                     let id = cx.drawing_object_id(saved_object_id(obj, "nvPicPr"));
-                    sheet.images.push(Image { id, anchor, data: data.into(), mime: mime_for(&target).to_string(), alt });
+                    sheet.images.push(Image { id, anchor, data: data.into(), mime: mime_for(&target).to_string(), alt, name, line, line_width_pt });
                 }
                 "graphicFrame" => {
                     let Some(gd) = obj.path(&["graphic", "graphicData"]) else { continue };
@@ -349,6 +364,7 @@ fn read_shape(obj: &El, anchor: Anchor, theme: Option<&OutlineTheme>) -> Option<
     let outline = outline::read(ln, obj.path(&["style", "lnRef"]), theme);
     let text = tb.map(|tb| if has_math { math_body_text(tb) } else { body_text(tb) }).unwrap_or_default();
     let mut format = read_text_format(obj.child("txBody"));
+    format.name = custom_name(obj.path(&["nvSpPr", "cNvPr"]).and_then(|c| c.attr("name")));
     format.no_fill = sp.child("noFill").is_some();
     format.no_line = outline.no_line;
     format.line_width_pt = outline.width_pt;
@@ -685,7 +701,17 @@ pub fn write_drawing(sheet: &Sheet, theme: &Theme, objs: &[Obj<'_>]) -> String {
         match o {
             Obj::Image(img, rid) => {
                 let placement = to_placement(sheet, &img.anchor);
-                let mut anchor = CraftAnchor::picture(placement, u32::try_from(id).unwrap_or(u32::MAX), &format!("Picture {name}"), &img.alt, rid);
+                let pic_name = if img.name.trim().is_empty() { format!("Picture {name}") } else { img.name.clone() };
+                let mut anchor = CraftAnchor::picture(placement, u32::try_from(id).unwrap_or(u32::MAX), &pic_name, &img.alt, rid);
+                if let Some(border) = img.line
+                    && let Some(sp) = anchor.object.child_mut("xdr:spPr")
+                {
+                    let width = craft_drawingml::pt_to_emu(img.line_width_pt.filter(|w| w.is_finite()).map_or(0.75, |w| w.clamp(0.0, 1584.0)));
+                    let fill = srgb(&border, theme).map_or_else(String::new, |c| format!("<a:solidFill>{c}</a:solidFill>"));
+                    if let Some(ln) = parse_craft_fragment(&format!("<a:ln w=\"{width}\">{fill}</a:ln>")) {
+                        sp.children.push(craft_xml::Node::El(ln));
+                    }
+                }
                 if let Some(ext) = anchor.object.child_mut("xdr:spPr").and_then(|sp| sp.child_mut("a:xfrm")).and_then(|x| x.child_mut("a:ext")) {
                     let e = |v: f32| ((v.max(0.0) as f64) * EMU_PER_PX).round() as i64;
                     ext.set_attr("cx", e(img.anchor.width));
@@ -774,10 +800,11 @@ fn write_plain_shape(s: &mut String, sh: &Shape, id: u64, name: usize, theme: &T
         ShapeKind::TextBox | ShapeKind::WordArt | ShapeKind::Equation => ("rect", true),
         ShapeKind::Icon | ShapeKind::Ink => ("rect", false),
     };
+    let shape_name = if sh.format.name.trim().is_empty() { format!("Shape {name}") } else { sh.format.name.clone() };
     let _ = write!(
         s,
-        "<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"{id}\" name=\"Shape {}\"/><xdr:cNvSpPr{}/></xdr:nvSpPr><xdr:spPr>{}<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>",
-        name,
+        "<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"{id}\" name=\"{}\"/><xdr:cNvSpPr{}/></xdr:nvSpPr><xdr:spPr>{}<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>",
+        esc_attr(&shape_name),
         if tx { " txBox=\"1\"" } else { "" },
         xfrm_rot(&sh.anchor, "a:xfrm", sh.rotation)
     );

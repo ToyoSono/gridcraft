@@ -1,4 +1,4 @@
-//! Right-hand task panes: Comments, Watch Window, Selection Pane, Format Chart.
+//! Right-hand task panes: Comments, Watch Window, Selection Pane, Format Chart, Format Shape/Picture.
 
 use egui::{Color32, Ui, vec2};
 use serde_json::{Value as Json, json};
@@ -9,6 +9,15 @@ use crate::SheetApp;
 use crate::theme::{self, Tokens};
 
 pub fn show(app: &mut SheetApp, ui: &mut Ui) {
+    // The Format pane follows the selection once open (shape/picture <-> chart), but does
+    // not open by itself: opening it on selection would resize the grid under the pointer
+    // mid-drag. It opens from the context menu and the Shape Format ribbon tab, as in Excel.
+    let formattable = !app.selected_objects.is_empty() && app.selected_objects.iter().all(|o| matches!(o.kind, ObjKind::Shape | ObjKind::Image));
+    if formattable && app.grid.pane.as_deref() == Some("formatChart") {
+        app.grid.pane = Some("formatObject".into());
+    } else if app.grid.pane.as_deref() == Some("formatObject") && app.selected_chart().is_some() {
+        app.grid.pane = Some("formatChart".into());
+    }
     // The Comments pane is engine state (`review.showComments`, so agents can drive it); the other
     // panes are UI state. One pane shows at a time: opening another one closes Comments.
     if app.grid.pane.as_deref() == Some("comments") {
@@ -29,6 +38,13 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 "watch" => "Watch Window",
                 "selection" => "Selection",
                 "formatChart" => "Format Chart Area",
+                "formatObject" => {
+                    if app.selected_objects.iter().all(|o| o.kind == ObjKind::Image) && !app.selected_objects.is_empty() {
+                        "Format Picture"
+                    } else {
+                        "Format Shape"
+                    }
+                }
                 _ => "",
             };
             ui.label(egui::RichText::new(title).font(theme::ui_bold(15.0)));
@@ -47,6 +63,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             "watch" => watch(app, ui),
             "selection" => selection(app, ui),
             "formatChart" => format_chart(app, ui),
+            "formatObject" => format_object(app, ui),
             _ => {}
         });
     });
@@ -408,5 +425,266 @@ fn chart_slider(ui: &mut Ui, draft: egui::Id, value: u32, range: std::ops::Range
     } else {
         ui.data_mut(|d| d.remove::<u32>(draft));
         None
+    }
+}
+
+/// Points (the model's unit, 96 per inch) to centimetres, as Excel's Format pane shows size.
+fn pt_to_cm(pt: f64) -> f64 {
+    pt * 2.54 / 96.0
+}
+fn cm_to_pt(cm: f64) -> f64 {
+    cm * 96.0 / 2.54
+}
+
+/// A numeric pane field that keeps the value being typed or dragged in a draft and returns
+/// the committed value once, when the interaction ends. Escape cancels; an unchanged value
+/// returns `None`. A mixed multi-selection shows `current` as the first object's value and
+/// marks the label, so typing replaces every object's value.
+fn pane_number(ui: &mut Ui, id: egui::Id, label: &str, current: f64, range: std::ops::RangeInclusive<f64>, suffix: &str) -> Option<f64> {
+    let mut value = ui.data_mut(|d| d.get_temp::<f64>(id)).unwrap_or(current);
+    let r = ui.add(egui::DragValue::new(&mut value).prefix(format!("{label} ")).suffix(suffix).speed(0.05).range(range).max_decimals(2));
+    if r.drag_stopped() || r.lost_focus() {
+        ui.data_mut(|d| d.remove::<f64>(id));
+        if crate::framework::escape_pressed(ui.ctx()) || (value - current).abs() < 1e-9 { None } else { Some(value) }
+    } else if r.dragged() || r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, value));
+        None
+    } else {
+        ui.data_mut(|d| d.remove::<f64>(id));
+        None
+    }
+}
+
+/// A colour row of the Format pane: a swatch menu (the shared palette) plus the current
+/// colour's hex, or the no-colour state. Returns the palette's answer: a hex colour or
+/// `"none"`.
+fn pane_color(ui: &mut Ui, label: &str, current: Option<Color32>, none_label: &str, theme_colors: &[u32; 12]) -> Option<String> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let (r, _) = ui.allocate_exact_size(vec2(18.0, 14.0), egui::Sense::hover());
+        match current {
+            Some(c) => {
+                ui.painter().rect_filled(r, 2.0, c);
+            }
+            None => {
+                ui.painter().rect_stroke(r, 2.0, egui::Stroke::new(1.0, Color32::GRAY), egui::StrokeKind::Inside);
+                ui.painter().line_segment([r.left_bottom(), r.right_top()], egui::Stroke::new(1.0, Color32::RED));
+            }
+        }
+        ui.menu_button("Choose…", |ui| {
+            if let Some(c) = crate::widgets::color_palette_fixed(ui, theme_colors, none_label) {
+                picked = Some(c);
+                ui.close();
+            }
+        });
+    });
+    picked
+}
+
+/// The Format pane for shapes and pictures: name, size and position, fill and line (a
+/// picture's border), shape text formatting and picture alt text. Every edit runs
+/// `object.format` on the whole selection as one undo step; a property the selection
+/// disagrees on shows the first object's value and editing it sets every object.
+fn format_object(app: &mut SheetApp, ui: &mut Ui) {
+    use gridcraft_engine::model::{Color, ShapeKind, ShapeTextAlign, ShapeTextAnchor};
+    let refs: Vec<ObjRef> = app.selected_objects.iter().copied().filter(|o| matches!(o.kind, ObjKind::Shape | ObjKind::Image)).collect();
+    if refs.is_empty() {
+        ui.label(egui::RichText::new("Select a shape or picture to format it.").italics());
+        return;
+    }
+    let Some((shapes, images, theme, sheet)) = app.session.active().and_then(|d| {
+        let sh = d.wb.active()?;
+        let shapes: Vec<_> =
+            refs.iter().filter(|o| o.kind == ObjKind::Shape).filter_map(|o| sh.shapes.iter().find(|v| v.id == o.id).cloned()).collect();
+        let images: Vec<_> =
+            refs.iter().filter(|o| o.kind == ObjKind::Image).filter_map(|o| sh.images.iter().find(|v| v.id == o.id).cloned()).collect();
+        Some((shapes, images, d.wb.theme.clone(), sh.clone()))
+    }) else {
+        ui.label("The object no longer exists.");
+        return;
+    };
+    if shapes.len() + images.len() != refs.len() {
+        ui.label("The object no longer exists.");
+        return;
+    }
+    let objects = app.selected_objects_json();
+    let key: Vec<(u8, u32)> = refs.iter().map(|o| (o.kind as u8, o.id)).collect();
+    let run = |app: &mut SheetApp, mut params: serde_json::Map<String, Json>| {
+        params.insert("objects".into(), objects.clone());
+        app.run_or_alert("object.format", Json::Object(params));
+    };
+    let one = |k: &str, v: Json| {
+        let mut m = serde_json::Map::new();
+        m.insert(k.into(), v);
+        m
+    };
+    let anchors: Vec<_> = shapes.iter().map(|v| v.anchor).chain(images.iter().map(|v| v.anchor)).collect();
+    let mixed = |vals: &[f64]| vals.iter().any(|v| (v - vals[0]).abs() > 0.01);
+    if refs.len() > 1 {
+        ui.label(format!("{} objects selected. Editing a property sets it on all of them.", refs.len()));
+    }
+    // Name (one object: several would all take the same name).
+    if refs.len() == 1 {
+        egui::CollapsingHeader::new("Name").default_open(true).show(ui, |ui| {
+            let (current, hint) = if let Some(sp) = shapes.first() {
+                (sp.format.name.clone(), format!("{:?} {}", sp.kind, sp.id))
+            } else {
+                (images[0].name.clone(), format!("Picture {}", images[0].id))
+            };
+            let field = egui::Id::unique(("gridcraft.format_name", &key));
+            if let Some(name) = crate::widgets::committed_text(ui, field, &current, None)
+                && name.trim() != current
+            {
+                run(app, one("name", json!(name)));
+            }
+            ui.label(egui::RichText::new(format!("Empty shows the default name ({hint}).")).small());
+        });
+    }
+    egui::CollapsingHeader::new("Size & Position").default_open(true).show(ui, |ui| {
+        let widths: Vec<f64> = anchors.iter().map(|a| f64::from(a.width)).collect();
+        let heights: Vec<f64> = anchors.iter().map(|a| f64::from(a.height)).collect();
+        let lock_id = egui::Id::unique(("gridcraft.format_lock_aspect", &key));
+        let mut lock = ui.data_mut(|d| d.get_temp::<bool>(lock_id)).unwrap_or(!images.is_empty() && shapes.is_empty());
+        if ui.checkbox(&mut lock, "Lock aspect ratio").changed() {
+            ui.data_mut(|d| d.insert_temp(lock_id, lock));
+        }
+        let wlabel = if mixed(&widths) { "Width (mixed)" } else { "Width" };
+        if let Some(cm) = pane_number(ui, egui::Id::unique(("gridcraft.format_w", &key)), wlabel, pt_to_cm(widths[0]), 0.01..=265.0, " cm") {
+            let w = cm_to_pt(cm);
+            let mut m = one("width", json!(w));
+            if lock && widths[0] > 0.0 {
+                m.insert("height".into(), json!(heights[0] * w / widths[0]));
+            }
+            run(app, m);
+        }
+        let hlabel = if mixed(&heights) { "Height (mixed)" } else { "Height" };
+        if let Some(cm) = pane_number(ui, egui::Id::unique(("gridcraft.format_h", &key)), hlabel, pt_to_cm(heights[0]), 0.0..=265.0, " cm") {
+            let h = cm_to_pt(cm);
+            let mut m = one("height", json!(h));
+            if lock && heights[0] > 0.0 {
+                m.insert("width".into(), json!(widths[0] * h / heights[0]));
+            }
+            run(app, m);
+        }
+        if refs.len() == 1 {
+            let a = anchors[0];
+            let x: f64 = (0..a.cell.col).map(|c| f64::from(sheet.col_width(c))).sum::<f64>() + f64::from(a.dx);
+            let y: f64 = (0..a.cell.row).map(|r| f64::from(sheet.row_height(r))).sum::<f64>() + f64::from(a.dy);
+            if let Some(cm) = pane_number(ui, egui::Id::unique(("gridcraft.format_x", &key)), "Horizontal position", pt_to_cm(x), 0.0..=2650.0, " cm")
+            {
+                run(app, one("x", json!(cm_to_pt(cm))));
+            }
+            if let Some(cm) = pane_number(ui, egui::Id::unique(("gridcraft.format_y", &key)), "Vertical position", pt_to_cm(y), 0.0..=2650.0, " cm") {
+                run(app, one("y", json!(cm_to_pt(cm))));
+            }
+        }
+        if !shapes.is_empty() && images.is_empty() && shapes.iter().all(|sp| sp.kind != ShapeKind::Ink) {
+            let rots: Vec<f64> = shapes.iter().map(|sp| f64::from(sp.rotation)).collect();
+            let label = if mixed(&rots) { "Rotation (mixed)" } else { "Rotation" };
+            if let Some(deg) = pane_number(ui, egui::Id::unique(("gridcraft.format_rot", &key)), label, rots[0], 0.0..=359.0, "°") {
+                run(app, one("rotation", json!(deg)));
+            }
+        }
+        if !images.is_empty() && shapes.is_empty() && ui.button("Reset size").clicked() {
+            run(app, one("resetSize", json!(true)));
+        }
+    });
+    if !shapes.is_empty() && images.is_empty() {
+        egui::CollapsingHeader::new("Fill & Line").default_open(true).show(ui, |ui| {
+            let fill = shapes[0].fill.resolve(&theme).filter(|_| !shapes[0].format.no_fill).map(theme::color32);
+            if let Some(c) = pane_color(ui, "Fill", fill, "No Fill", &theme.colors) {
+                run(app, one("fill", json!(c)));
+            }
+            let line =
+                if shapes[0].format.no_line { None } else { Some(shapes[0].line.resolve(&theme).map(theme::color32).unwrap_or(Color32::DARK_GRAY)) };
+            if let Some(c) = pane_color(ui, "Line", line, "No Line", &theme.colors) {
+                run(app, one("line", json!(c)));
+            }
+            let w = shapes[0].format.line_width_pt.unwrap_or(0.75);
+            if let Some(v) = pane_number(ui, egui::Id::unique(("gridcraft.format_line_w", &key)), "Line width", w, 0.0..=100.0, " pt") {
+                run(app, one("lineWidthPt", json!(v)));
+            }
+        });
+    }
+    if !images.is_empty() && shapes.is_empty() {
+        egui::CollapsingHeader::new("Border").default_open(true).show(ui, |ui| {
+            let border = images[0].line.map(|c| c.resolve(&theme).map(theme::color32).unwrap_or(Color32::BLACK));
+            if let Some(c) = pane_color(ui, "Border", border, "No Border", &theme.colors) {
+                run(app, one("line", json!(c)));
+            }
+            let w = images[0].line_width_pt.unwrap_or(0.75);
+            if let Some(v) = pane_number(ui, egui::Id::unique(("gridcraft.format_border_w", &key)), "Border width", w, 0.0..=100.0, " pt") {
+                run(app, one("lineWidthPt", json!(v)));
+            }
+        });
+        if refs.len() == 1 {
+            egui::CollapsingHeader::new("Alt Text").default_open(true).show(ui, |ui| {
+                let field = egui::Id::unique(("gridcraft.format_alt", &key));
+                if let Some(alt) = crate::widgets::committed_text(ui, field, &images[0].alt, None)
+                    && alt != images[0].alt
+                {
+                    run(app, one("alt", json!(alt)));
+                }
+            });
+        }
+    }
+    let text_shapes: Vec<_> = shapes.iter().filter(|sp| !matches!(sp.kind, ShapeKind::Ink | ShapeKind::Icon)).collect();
+    if !text_shapes.is_empty() && images.is_empty() && text_shapes.len() == shapes.len() {
+        egui::CollapsingHeader::new("Text").default_open(true).show(ui, |ui| {
+            let f = &text_shapes[0].format;
+            ui.horizontal(|ui| {
+                ui.label("Font");
+                let field = egui::Id::unique(("gridcraft.format_font", &key));
+                if let Some(font) = crate::widgets::committed_text(ui, field, f.font.as_deref().unwrap_or(""), Some(140.0))
+                    && font.trim() != f.font.as_deref().unwrap_or("")
+                {
+                    run(app, one("font", json!(font)));
+                }
+            });
+            let size = f64::from(f.font_size.unwrap_or(11.0));
+            if let Some(v) = pane_number(ui, egui::Id::unique(("gridcraft.format_font_size", &key)), "Font size", size, 1.0..=400.0, " pt") {
+                run(app, one("fontSize", json!(v)));
+            }
+            ui.horizontal(|ui| {
+                let mut bold = f.bold;
+                if ui.checkbox(&mut bold, "Bold").changed() {
+                    run(app, one("bold", json!(bold)));
+                }
+                let mut italic = f.italic;
+                if ui.checkbox(&mut italic, "Italic").changed() {
+                    run(app, one("italic", json!(italic)));
+                }
+            });
+            let tc = f.text_color.and_then(|c: Color| c.resolve(&theme)).map(theme::color32);
+            if let Some(c) = pane_color(ui, "Text colour", tc, "Automatic", &theme.colors) {
+                // The palette's "none" is Automatic here: no stored text colour.
+                run(app, one("textColor", if c == "none" { Json::Null } else { json!(c) }));
+            }
+            ui.horizontal(|ui| {
+                ui.label("Align");
+                for (label, v, cur) in [
+                    ("Left", "left", f.align == Some(ShapeTextAlign::Left)),
+                    ("Center", "center", f.align == Some(ShapeTextAlign::Center)),
+                    ("Right", "right", f.align == Some(ShapeTextAlign::Right)),
+                ] {
+                    if ui.selectable_label(cur, label).clicked() {
+                        run(app, one("align", json!(v)));
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Vertical");
+                for (label, v, cur) in [
+                    ("Top", "top", f.anchor == Some(ShapeTextAnchor::Top)),
+                    ("Middle", "middle", f.anchor == Some(ShapeTextAnchor::Middle)),
+                    ("Bottom", "bottom", f.anchor == Some(ShapeTextAnchor::Bottom)),
+                ] {
+                    if ui.selectable_label(cur, label).clicked() {
+                        run(app, one("textAnchor", json!(v)));
+                    }
+                }
+            });
+        });
     }
 }

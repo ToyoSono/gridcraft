@@ -418,6 +418,11 @@ pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Wor
         } else {
             p.rect_filled(r, 0.0, Tokens::get(p.ctx()).sheet_track);
         }
+        if let Some(border) = im.line {
+            let col = border.resolve(&wb.theme).map(theme::color32).unwrap_or(Color32::BLACK);
+            let w = im.line_width_pt.filter(|w| w.is_finite()).map_or(1.0, |w| (w.clamp(0.0, 1584.0) as f32) * (4.0 / 3.0) * geo.z);
+            p.rect_stroke(r, 0.0, Stroke::new(w, col), StrokeKind::Inside);
+        }
         done(start, r);
     }
     for (ci, ch) in sh.charts.iter().enumerate() {

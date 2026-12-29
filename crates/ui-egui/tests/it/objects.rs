@@ -1006,3 +1006,25 @@ fn a_cut_recovered_during_the_close_keeps_name_protection() {
     assert_eq!(object_count(&h), before + 1, "nothing pasted the second time");
     assert_eq!(kept(&h), Value::text("keep me"), "the names were not written into the cell");
 }
+
+#[test]
+fn the_format_pane_edits_the_selected_shape_and_follows_the_selection() {
+    use egui_kittest::kittest::Queryable as _;
+    let (mut h, objs) = fixture();
+    h.state_mut().selected_objects = vec![objs.text_box];
+    h.state_mut().grid.pane = Some("formatObject".into());
+    h.run_steps(2);
+    h.get_by_label("Bold").click();
+    h.run_steps(2);
+    let app = h.state();
+    let sh = app.session.doc().unwrap().wb.active().unwrap();
+    let sp = sh.shapes.iter().find(|v| v.id == objs.text_box.id).unwrap();
+    assert!(sp.format.bold, "the pane's Bold checkbox formats the shape");
+    // The open pane follows the selection to a picture, and to a chart as Format Chart.
+    h.state_mut().selected_objects = vec![objs.image];
+    h.run_steps(2);
+    assert_eq!(h.state().grid.pane.as_deref(), Some("formatObject"));
+    h.state_mut().selected_objects = vec![objs.chart];
+    h.run_steps(2);
+    assert_eq!(h.state().grid.pane.as_deref(), Some("formatChart"));
+}

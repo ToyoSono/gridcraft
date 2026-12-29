@@ -966,6 +966,16 @@ pub struct Image {
     pub data: std::sync::Arc<Vec<u8>>,
     pub mime: String,
     pub alt: String,
+    /// The picture's name (DrawingML `cNvPr name`); empty is the default (`Picture {id}`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Border line colour (`a:ln` in the picture's `spPr`); `None` is no border,
+    /// `Some(Color::Auto)` a border in the default colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<Color>,
+    /// Border width in points; absent with a border is the default width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_width_pt: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1335,6 +1345,9 @@ pub enum ShapeTextAnchor {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShapeFormat {
+    /// The shape's name (DrawingML `cNvPr name`); empty is the default (`{kind} {id}`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
     /// Write an explicit no-fill when `Shape::fill` is Auto.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_fill: bool,
