@@ -622,44 +622,7 @@ impl Dialog {
                 d.values.insert("sheet".into(), json!(first));
                 d
             }
-            "pasteSpecial" => Dialog::form(
-                "pasteSpecial",
-                "Paste Special",
-                "edit.pasteSpecial",
-                vec![
-                    Choice {
-                        key: "what",
-                        label: "Paste",
-                        options: vec![
-                            ("all", "All"),
-                            ("formulas", "Formulas (F)"),
-                            ("values", "Values (V)"),
-                            ("formats", "Formats (T)"),
-                            ("comments", "Comments and notes (C)"),
-                            ("validation", "Validation"),
-                            ("allExceptBorders", "All except borders"),
-                            ("columnWidths", "Column widths"),
-                            ("formulasAndNumberFormats", "Formulas and number formats"),
-                            ("valuesAndNumberFormats", "Values and number formats"),
-                        ],
-                    },
-                    Choice {
-                        key: "operation",
-                        label: "Operation",
-                        options: vec![
-                            ("none", "None"),
-                            ("add", "Paste Special|Add"),
-                            ("subtract", "Subtract"),
-                            ("multiply", "Multiply"),
-                            ("divide", "Divide"),
-                        ],
-                    },
-                    Check { key: "skipBlanks", label: "Skip blanks" },
-                    Check { key: "transpose", label: "Transpose (E)" },
-                    Check { key: "link", label: "Paste Link" },
-                ],
-                json!({"what": "all", "operation": "none"}),
-            ),
+            "pasteSpecial" => paste::open_paste_special(app),
             "series" => Dialog::form(
                 "series",
                 "Series",

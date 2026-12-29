@@ -274,6 +274,11 @@ fn services() -> Services {
         // elsewhere the HTML flavour and names go through copy_html above.
         #[cfg(target_os = "windows")]
         copy_objects: Some(Box::new(|flavours| clipboard_windows::copy_objects(flavours))),
+        // Windows reads the SVG flavour another application published;
+        // arboard cannot read custom flavours, so elsewhere Paste takes
+        // a complete SVG document pasted as text as the picture instead.
+        #[cfg(target_os = "windows")]
+        paste_svg: Some(Box::new(clipboard_windows::paste_svg)),
         paste_text: Some(Box::new(move || read_clipboard(&text_clipboard, |clipboard| clipboard.get_text()))),
         paste_image: Some(Box::new(move || {
             let image = read_clipboard(&image_clipboard, |clipboard| clipboard.get_image())?;

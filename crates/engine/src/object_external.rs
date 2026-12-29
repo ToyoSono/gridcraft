@@ -123,7 +123,26 @@ pub(crate) fn render_external(wb: &Workbook, sheet: usize, clip: &ObjectClipboar
     let (width, height) = ((max_x - min_x + pad * 2.0).clamp(1.0, 8192.0), (max_y - min_y + pad * 2.0).clamp(1.0, 8192.0));
     let placed: Vec<Rect> = rects.iter().map(|&(x, y, w, h)| (x - min_x + pad, y - min_y + pad, w, h)).collect();
 
-    let mut svg = render_svg(wb, sheet, &clip.objects, &placed, width, height);
+    // A single SVG picture copies as itself: the original bytes are the
+    // SVG flavour, so a paste into Word (or back here) gets the drawing
+    // that was pasted in, not a re-rendering of it. Its placed size in
+    // the sheet is not in those bytes, so a resized picture copies at
+    // its natural size; in a multi-object copy it is embedded at its
+    // placed size instead (see `render_svg`). There is no PNG flavour:
+    // the engine does not rasterise SVG, and a blank or placeholder PNG
+    // would paste as a wrong picture where the SVG is refused.
+    let single_svg = match clip.objects.as_slice() {
+        [CopiedObject::Image(image)] => svg_image(image).map(str::to_string),
+        _ => None,
+    };
+    let (width, height) = match (&single_svg, placed.first()) {
+        (Some(_), Some(&(_, _, w, h))) => (w, h),
+        _ => (width, height),
+    };
+    let mut svg = match &single_svg {
+        Some(original) => original.clone(),
+        None => render_svg(wb, sheet, &clip.objects, &placed, width, height),
+    };
     if svg.len() > MAX_SVG_BYTES {
         // A graphic past the cap (a huge embedded picture, say) is replaced
         // by a labelled placeholder; the PNG flavour still carries it.
@@ -138,7 +157,7 @@ pub(crate) fn render_external(wb: &Workbook, sheet: usize, clip: &ObjectClipboar
             esc(text)
         );
     }
-    let png = render_png(wb, sheet, &clip.objects, &placed, width, height);
+    let png = if single_svg.is_some() { Vec::new() } else { render_png(wb, sheet, &clip.objects, &placed, width, height) };
     let payload = payload_json(clip, token).filter(|p| p.len() <= MAX_PAYLOAD_BYTES);
     let html = render_html(&svg, &png, text, token, payload.as_deref(), width, height);
     ExternalCopy { svg, png, html, width, height, payload: payload.is_some() }
@@ -372,6 +391,19 @@ fn embeddable_image(image: &Image) -> bool {
     matches!(image.mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/bmp") && image.data.len() <= MAX_IMAGE_BYTES
 }
 
+/// An SVG picture's markup, when it is safe to publish or accept: the
+/// same validation a pasted SVG picture passes, so a picture that
+/// arrived in a workbook file with a script or an external reference is
+/// never put on the clipboard as a graphic. (It still travels in the
+/// object payload only when it passes; see `parse_object`.)
+fn svg_image(image: &Image) -> Option<&str> {
+    if !image.mime.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("image/svg+xml") {
+        return None;
+    }
+    crate::svg_picture::validate_svg(&image.data).ok()?;
+    std::str::from_utf8(&image.data).ok()
+}
+
 fn render_svg(wb: &Workbook, sheet: usize, objects: &[CopiedObject], placed: &[Rect], width: f32, height: f32) -> String {
     let mut out = String::new();
     let _ = write!(
@@ -388,7 +420,21 @@ fn render_svg(wb: &Workbook, sheet: usize, objects: &[CopiedObject], placed: &[R
                 out.push_str(&crate::chart_svg::chart_svg_at(wb, sheet, chart, x, y));
             }
             CopiedObject::Image(image) => {
-                if embeddable_image(image) {
+                if svg_image(image).is_some() {
+                    // Embedded as a data: image at its placed size, not
+                    // inlined: its ids cannot collide with the composite's,
+                    // and a reader that will not run it shows nothing
+                    // rather than half a drawing.
+                    let _ = write!(
+                        out,
+                        "<image x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" href=\"data:image/svg+xml;base64,{}\"/>",
+                        num(x),
+                        num(y),
+                        num(w),
+                        num(h),
+                        base64_encode(&image.data)
+                    );
+                } else if embeddable_image(image) {
                     let _ = write!(
                         out,
                         "<image x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" href=\"data:{};base64,{}\"/>",
@@ -667,7 +713,7 @@ fn parse_object(entry: &Json, images_total: &mut usize) -> Result<CopiedObject, 
         }
         "image" => {
             let image: Image = serde_json::from_value(body.clone()).map_err(|_| "a copied picture can't be read".to_string())?;
-            if !embeddable_image(&image) || image.data.is_empty() || image.alt.len() > MAX_TEXT_BYTES {
+            if !(embeddable_image(&image) || svg_image(&image).is_some()) || image.data.is_empty() || image.alt.len() > MAX_TEXT_BYTES {
                 return Err("a copied picture can't be pasted".into());
             }
             *images_total += image.data.len();

@@ -202,7 +202,17 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(
         for obj in objs {
             match obj.name.as_str() {
                 "pic" => {
-                    let Some(rid) = obj.path(&["blipFill", "blip"]).and_then(|b| b.attr("embed")) else { continue };
+                    // An SVG picture as Excel writes it: the blip embeds a
+                    // raster fallback and an `asvg:svgBlip` extension the
+                    // vector. The vector is the picture; the fallback is
+                    // for readers without SVG.
+                    let blip = obj.path(&["blipFill", "blip"]);
+                    let svg_rid = blip
+                        .and_then(|b| b.child("extLst"))
+                        .and_then(|x| x.children.iter().find(|e| e.name == "ext" && e.attr("uri") == Some("{96DAC541-7B7A-43D3-8B79-37D633B846F1}")))
+                        .and_then(|e| e.child("svgBlip"))
+                        .and_then(|svg| svg.attr("embed"));
+                    let Some(rid) = svg_rid.or_else(|| blip.and_then(|b| b.attr("embed"))) else { continue };
                     let Some(rel) = rels.iter().find(|r| r.id == rid && !r.external) else {
                         cx.warn("a linked (not embedded) picture was skipped");
                         continue;
@@ -680,6 +690,26 @@ pub fn write_drawing(sheet: &Sheet, theme: &Theme, objs: &[Obj<'_>]) -> String {
                     let e = |v: f32| ((v.max(0.0) as f64) * EMU_PER_PX).round() as i64;
                     ext.set_attr("cx", e(img.anchor.width));
                     ext.set_attr("cy", e(img.anchor.height));
+                }
+                // An SVG picture needs the `asvg:svgBlip` extension for
+                // Excel to show it as a vector; a plain blip embedding an
+                // SVG part is not a picture Excel draws. Excel's own
+                // files embed a raster fallback in the blip and the SVG
+                // in the extension; here both name the SVG part, as
+                // there is no raster rendering to fall back to, so a
+                // reader without SVG shows a placeholder instead.
+                if img.mime.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("image/svg+xml")
+                    && let Some(blip) = anchor.object.child_mut("xdr:blipFill").and_then(|fill| fill.child_mut("a:blip"))
+                {
+                    blip.children.push(craft_xml::Node::El(
+                        craft_xml::El::new("a:extLst").with_child(
+                            craft_xml::El::new("a:ext").with_attr("uri", "{96DAC541-7B7A-43D3-8B79-37D633B846F1}").with_child(
+                                craft_xml::El::new("asvg:svgBlip")
+                                    .with_attr("xmlns:asvg", "http://schemas.microsoft.com/office/drawing/2016/SVG/main")
+                                    .with_attr("r:embed", rid.as_str()),
+                            ),
+                        ),
+                    ));
                 }
                 items.push(CraftItem::Anchor(anchor));
             }

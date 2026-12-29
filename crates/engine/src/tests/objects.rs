@@ -2824,3 +2824,97 @@ fn an_external_payload_is_validated_before_anything_pastes() {
     // Nothing copied yet: the external rendering says so.
     assert!(s.execute("object.copyExternal", json!({})).is_err());
 }
+
+const MOLECULE_SVG: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="18.52539mm" height="20.64258mm" viewBox="0 0 70 78"><line x1="5" y1="5" x2="65" y2="73" stroke="black"/><text x="30" y="40" font-family="Arial" font-size="12">O</text></svg>"#;
+
+fn insert_svg(s: &mut Session, svg: &str) -> u32 {
+    id_of(
+        &s.execute("insert.picture", json!({"base64": crate::io::base64_encode(svg.as_bytes()), "mime": "image/svg+xml", "at": "B2"})).unwrap(),
+        "image",
+    )
+}
+
+#[test]
+fn an_svg_picture_inserts_at_its_physical_size_with_its_bytes_kept() {
+    let mut s = s();
+    let id = insert_svg(&mut s, MOLECULE_SVG);
+    let image = &sheet(&s, 0).images[0];
+    assert_eq!(image.id, id);
+    assert_eq!(image.mime, "image/svg+xml");
+    assert_eq!(image.data.as_slice(), MOLECULE_SVG.as_bytes(), "the original bytes are stored");
+    // 18.52539mm x 20.64258mm at 72pt to the inch: the size Excel places it at.
+    assert!((image.anchor.width - 52.5).abs() < 0.1, "width {}", image.anchor.width);
+    assert!((image.anchor.height - 58.5).abs() < 0.1, "height {}", image.anchor.height);
+    // A wide drawing shrinks to 640pt wide, keeping its aspect, and is
+    // never enlarged past its natural size.
+    let wide = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="500" viewBox="0 0 2000 500"/>"#;
+    insert_svg(&mut s, wide);
+    let image = &sheet(&s, 0).images[1];
+    assert_eq!((image.anchor.width, image.anchor.height), (640.0, 160.0));
+    // The content decides the type: SVG bytes under a raster mime are
+    // still an SVG picture, and a raster under the SVG mime is refused.
+    let out = s.execute("insert.picture", json!({"base64": crate::io::base64_encode(MOLECULE_SVG.as_bytes()), "mime": "image/png"})).unwrap();
+    assert_eq!(sheet(&s, 0).images[2].mime, "image/svg+xml");
+    assert_eq!(sheet(&s, 0).images[2].id, id_of(&out, "image"));
+    assert!(
+        s.execute("insert.picture", json!({"base64": crate::io::base64_encode(b"\x89PNG\r\n\x1a\n"), "mime": "image/svg+xml"})).is_err(),
+        "a raster claimed as SVG is refused"
+    );
+    // Saved as xlsx and reopened, the SVG picture is still the vector.
+    let saved = s.execute("file.saveBytes", json!({"format": "xlsx"})).unwrap();
+    let mut reopened = super::s();
+    reopened.execute("file.open", json!({"name": "molecule.xlsx", "base64": saved["base64"]})).unwrap();
+    let image = &sheet(&reopened, 0).images[0];
+    assert_eq!(image.mime, "image/svg+xml");
+    assert_eq!(image.data.as_slice(), MOLECULE_SVG.as_bytes());
+}
+
+#[test]
+fn a_dangerous_or_malformed_svg_picture_is_refused() {
+    let mut s = s();
+    for bad in [
+        "<svg><script>alert(1)</script></svg>",
+        "<!DOCTYPE svg [<!ENTITY x \"y\">]><svg/>",
+        r#"<svg><image href="https://example.com/x.png"/></svg>"#,
+        r#"<svg><image xlink:href="file:///etc/passwd"/></svg>"#,
+        "not a picture at all",
+    ] {
+        let out = s.execute("insert.picture", json!({"base64": crate::io::base64_encode(bad.as_bytes()), "mime": "image/svg+xml"}));
+        assert!(out.is_err(), "{bad}");
+    }
+    let huge = format!("<svg><!--{}--></svg>", "x".repeat(17 * 1024 * 1024));
+    assert!(
+        s.execute("insert.picture", json!({"base64": crate::io::base64_encode(huge.as_bytes()), "mime": "image/svg+xml"})).is_err(),
+        "past the size cap"
+    );
+    assert!(sheet(&s, 0).images.is_empty(), "nothing inserted");
+}
+
+#[test]
+fn copying_an_svg_picture_publishes_its_original_bytes_and_pastes_back() {
+    let mut s = s();
+    let id = insert_svg(&mut s, MOLECULE_SVG);
+    s.execute("object.copy", json!({"kind": "image", "id": id})).unwrap();
+    let out = s.execute("object.copyExternal", json!({"text": "Picture 1"})).unwrap();
+    assert_eq!(out["svg"].as_str().unwrap(), MOLECULE_SVG, "the SVG flavour is the original drawing");
+    assert_eq!(crate::io::base64_decode(out["pngBase64"].as_str().unwrap()).unwrap(), Vec::<u8>::new(), "no PNG flavour for an SVG picture");
+    // Another instance pastes the picture itself from the payload.
+    let html = out["html"].as_str().unwrap().to_string();
+    let mut other = super::s();
+    let pasted = refs_of(&other.execute("object.pasteExternal", json!({"clipboardHtml": html})).unwrap());
+    assert_eq!(pasted.len(), 1);
+    assert_eq!(pasted[0].kind, ObjKind::Image);
+    let image = &sheet(&other, 0).images[0];
+    assert_eq!(image.mime, "image/svg+xml");
+    assert_eq!(image.data.as_slice(), MOLECULE_SVG.as_bytes());
+
+    // In a multi-object copy the SVG picture is embedded at its placed
+    // size, as a data: image, beside the other objects.
+    let shape = id_of(&s.execute("insert.shape", json!({"kind": "ellipse", "at": "H2"})).unwrap(), "shape");
+    s.execute("object.copy", json!({"objects": [{"kind": "image", "id": id}, {"kind": "shape", "id": shape}]})).unwrap();
+    let out = s.execute("object.copyExternal", json!({"text": "Picture 1\nEllipse 1"})).unwrap();
+    let svg = out["svg"].as_str().unwrap();
+    assert!(svg.contains("data:image/svg+xml;base64,"), "embedded as a data: image: {svg}");
+    assert!(svg.contains("<ellipse"), "the shape beside it: {svg}");
+}

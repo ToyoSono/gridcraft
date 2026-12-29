@@ -31,6 +31,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 image = { workspace = true }
+resvg = { workspace = true }
 skrifa = { workspace = true }
 unicode-bidi = "=0.3.18"
 web-time = { workspace = true }

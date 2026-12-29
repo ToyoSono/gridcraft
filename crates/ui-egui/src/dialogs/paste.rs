@@ -1,9 +1,115 @@
 use super::{Dialog, Field, Json, Key, SheetApp, Stroke, json, theme, vec2};
 
+/// Paste Special as it opens, as Excel opens it: a cell copy gets the
+/// cell choices (All, Values, Formats, the operations); anything else
+/// on the clipboard — a picture, copied objects, text from elsewhere —
+/// gets the list of formats the clipboard actually holds, graphic
+/// before text and the first chosen. Choosing a format reads it again
+/// at paste time (`SheetApp::paste_special_format`).
+pub(super) fn open_paste_special(app: &mut SheetApp) -> Dialog {
+    if app.session.clipboard.is_none() {
+        let formats = app.paste_special_formats();
+        let default = formats.first().map_or("", |(value, _)| value);
+        return Dialog::form(
+            "pasteSpecial",
+            "Paste Special",
+            "edit.pasteSpecial",
+            vec![Field::Choice { key: "what", label: "Paste", options: formats }],
+            json!({"what": default}),
+        );
+    }
+    Dialog::form(
+        "pasteSpecial",
+        "Paste Special",
+        "edit.pasteSpecial",
+        vec![
+            Field::Choice {
+                key: "what",
+                label: "Paste",
+                options: vec![
+                    ("all", "All"),
+                    ("formulas", "Formulas (F)"),
+                    ("values", "Values (V)"),
+                    ("formats", "Formats (T)"),
+                    ("comments", "Comments and notes (C)"),
+                    ("validation", "Validation"),
+                    ("allExceptBorders", "All except borders"),
+                    ("columnWidths", "Column widths"),
+                    ("formulasAndNumberFormats", "Formulas and number formats"),
+                    ("valuesAndNumberFormats", "Values and number formats"),
+                ],
+            },
+            Field::Choice {
+                key: "operation",
+                label: "Operation",
+                options: vec![
+                    ("none", "None"),
+                    ("add", "Paste Special|Add"),
+                    ("subtract", "Subtract"),
+                    ("multiply", "Multiply"),
+                    ("divide", "Divide"),
+                ],
+            },
+            Field::Check { key: "skipBlanks", label: "Skip blanks" },
+            Field::Check { key: "transpose", label: "Transpose (E)" },
+            Field::Check { key: "link", label: "Paste Link" },
+        ],
+        json!({"what": "all", "operation": "none"}),
+    )
+}
+
+/// The format list Paste Special shows for a copy that is not cells, as
+/// Excel shows it: the formats present, one chosen, OK pastes that
+/// format. No formats is a spent cut or an empty clipboard.
+fn paste_special_formats(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool, open: &mut bool) {
+    let lang = app.ui.language;
+    let t = theme::Tokens::get(ui.ctx());
+    let options: Vec<(&'static str, &'static str)> = d
+        .fields
+        .iter()
+        .find_map(|f| match f {
+            Field::Choice { key: "what", options, .. } => Some(options.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(lang.tr("Paste as:")).strong());
+    egui::Frame::new().stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        if options.is_empty() {
+            ui.label(lang.tr("Nothing to paste."));
+        }
+        let cur = d.values.get("what").and_then(Json::as_str).unwrap_or("").to_string();
+        for (value, text) in &options {
+            if ui.radio(cur == *value, lang.tr(text)).clicked() {
+                d.set_value("what", json!(value));
+            }
+        }
+    });
+    ui.add_space(8.0);
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let ok = ui.add(egui::Button::new(egui::RichText::new(format!("   {}   ", lang.tr("OK"))).color(t.on_accent)).fill(t.accent));
+            if ok.clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                *confirm = true;
+            }
+            if ui.button(format!(" {} ", lang.tr("Cancel"))).clicked() {
+                *open = false;
+            }
+        });
+    });
+}
+
 /// Paste Special as Excel lays it out: Paste and Operation each in two columns of options, Skip
 /// blanks and Transpose side by side, and Paste Link as a button that pastes at once. The options
 /// come from the dialog's `fields`, so the letter shortcuts and the control channel see the same.
 pub(super) fn paste_special(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool, open: &mut bool) {
+    // No Operation group: this is the format list for a copy that is
+    // not cells, not the cell choices.
+    if !d.fields.iter().any(|f| matches!(f, Field::Choice { key: "operation", .. })) {
+        return paste_special_formats(app, ui, d, confirm, open);
+    }
     let lang = app.ui.language;
     // L, the Paste Link button's access key, pastes at once as the button does.
     let link_now = d.values.remove(PASTE_LINK_NOW).is_some_and(|v| v == json!(true));
@@ -117,7 +223,8 @@ fn mnemonic_action(key: Key) -> Option<(char, Mnemonic)> {
 
 /// Paste Special's legacy mnemonics select options; Enter still performs the paste.
 pub(super) fn paste_special_shortcuts(d: &mut Dialog, ctx: &egui::Context) {
-    if ctx.text_edit_focused() {
+    // The access keys belong to the cell choices; the format list has none.
+    if ctx.text_edit_focused() || !d.fields.iter().any(|f| matches!(f, Field::Choice { key: "operation", .. })) {
         return;
     }
     let right_alt = ctx.input(|i| {

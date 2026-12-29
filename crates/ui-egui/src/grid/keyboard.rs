@@ -28,11 +28,23 @@ fn keyboard_elsewhere(app: &SheetApp, ctx: &egui::Context, resp: &egui::Response
         || app.macros.question.is_some()
 }
 
-/// Grid keyboard handling when no text field has focus.
-pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Response, geo: &Geo, sh: &Sheet) {
-    if keyboard_elsewhere(app, ctx, resp) {
-        return;
-    }
+/// Ctrl/Cmd+V that egui did not turn into a Paste event (a clipboard
+/// with no text and no bitmap): the key itself is the paste.
+fn textless_paste_key(m: egui::Modifiers, paste_event: bool) -> bool {
+    (m.ctrl || m.command) && !m.alt && !paste_event
+}
+
+fn is_paste_event(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Paste(_) | egui::Event::PasteImage(_))
+}
+
+fn is_shortcut_key(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { pressed: true, modifiers: m, key, .. }
+        if !m.alt && (m.ctrl || m.command || (m.shift && *key == egui::Key::Space)))
+}
+
+/// Focus, the focus lock and IME for the grid, before its keys are read.
+fn prepare_grid_keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Response, geo: &Geo, sh: &Sheet) {
     if ctx.memory(|m| m.focused()).is_none() {
         resp.request_focus();
     }
@@ -41,12 +53,23 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
         m.set_focus_lock_filter(resp.id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
     });
     request_grid_ime(app, ctx, resp, geo, sh);
+}
+
+/// Grid keyboard handling when no text field has focus.
+pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Response, geo: &Geo, sh: &Sheet) {
+    if keyboard_elsewhere(app, ctx, resp) {
+        return;
+    }
+    prepare_grid_keyboard(app, ctx, resp, geo, sh);
     let events = grid_events(app, ctx, sh);
+    // Ctrl/Cmd+V on a clipboard with no text and no bitmap (a vector
+    // graphic alone: SVG/EMF flavours) reaches egui as no Paste event at
+    // all; the key itself is then the paste, read from the clipboard as
+    // the ribbon Paste reads it. When a Paste event did arrive, it is
+    // the paste and the key must not paste a second time.
+    let paste_event = events.iter().any(is_paste_event);
     // A shortcut key that also types a character (Shift+Space sends Text(" ")) must not start an edit.
-    let shortcut_pressed = events.iter().any(|e| {
-        matches!(e, egui::Event::Key { pressed: true, modifiers: m, key, .. }
-            if !m.alt && (m.ctrl || m.command || (m.shift && *key == egui::Key::Space)))
-    });
+    let shortcut_pressed = events.iter().any(is_shortcut_key);
     let page = ((geo.cells.height() / geo.z) / sh.default_row_height).floor().max(1.0) as i64;
     // Alt shortcuts type their character too on Windows and Linux (Alt+= sends Text("=")): once
     // a shortcut ran, that text must not start an edit over what it just did.
@@ -93,6 +116,7 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
                 let shift = m.shift;
                 let mv = |app: &mut SheetApp, dr: i64, dc: i64| move_selection(app, dr, dc, shift, cmd);
                 match key {
+                    Key::V if textless_paste_key(m, paste_event) => app.paste_from_clipboard(),
                     Key::ArrowUp => mv(app, -1, 0),
                     Key::ArrowDown => mv(app, 1, 0),
                     // Arrows follow the screen: on a right-to-left sheet Left goes to the next column.
