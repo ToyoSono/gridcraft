@@ -709,7 +709,7 @@ fn parse_object(entry: &Json, images_total: &mut usize) -> Result<CopiedObject, 
                 return Err("a copied chart has too many series".into());
             }
             check_anchor(&chart.anchor)?;
-            CopiedObject::Chart { chart, preserved: None }
+            CopiedObject::Chart { chart: Box::new(chart), preserved: None }
         }
         "image" => {
             let image: Image = serde_json::from_value(body.clone()).map_err(|_| "a copied picture can't be read".to_string())?;

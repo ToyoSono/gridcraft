@@ -333,7 +333,7 @@ pub struct Clipboard {
 /// unmodelled chart XML as the original would have.
 #[derive(Clone, Debug)]
 pub enum CopiedObject {
-    Chart { chart: model::Chart, preserved: Option<model::PreservedChart> },
+    Chart { chart: Box<model::Chart>, preserved: Option<model::PreservedChart> },
     Image(model::Image),
     Shape(model::Shape),
     Slicer(model::Slicer),
@@ -1319,7 +1319,7 @@ impl Session {
             .filter_map(|(i, o)| {
                 let found = wb.sheets.iter().find_map(|sh| match o.kind {
                     model::ObjKind::Chart => {
-                        sh.charts.iter().find(|c| c.id == o.id).map(|c| CopiedObject::Chart { chart: c.clone(), preserved: None })
+                        sh.charts.iter().find(|c| c.id == o.id).map(|c| CopiedObject::Chart { chart: Box::new(c.clone()), preserved: None })
                     }
                     model::ObjKind::Image => sh.images.iter().find(|c| c.id == o.id).map(|c| CopiedObject::Image(c.clone())),
                     model::ObjKind::Shape | model::ObjKind::Equation => {

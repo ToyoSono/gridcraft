@@ -325,7 +325,7 @@ fn clone_objects(s: &Session, sheet: usize, refs: &[ObjRef], cmd: &str) -> Resul
     for o in refs {
         let copied = match o.kind {
             ObjKind::Chart => sh.charts.iter().find(|c| c.id == o.id).map(|c| CopiedObject::Chart {
-                chart: c.clone(),
+                chart: Box::new(c.clone()),
                 preserved: sh.preserved.as_deref().and_then(|p| p.charts.iter().find(|k| k.id == o.id).cloned()),
             }),
             ObjKind::Image => sh.images.iter().find(|c| c.id == o.id).map(|c| CopiedObject::Image(c.clone())),
@@ -554,7 +554,7 @@ fn insert_copies(
                     if let Some(k) = preserved {
                         std::sync::Arc::make_mut(sh.preserved.get_or_insert_with(Default::default)).charts.push(k);
                     }
-                    sh.charts.push(chart);
+                    sh.charts.push(*chart);
                 }
                 CopiedObject::Image(image) => sh.images.push(image),
                 CopiedObject::Shape(shape) => sh.shapes.push(shape),

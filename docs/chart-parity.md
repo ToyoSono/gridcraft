@@ -44,7 +44,7 @@ Sources: `crates/model/src/features.rs` (`ChartKind`, `Chart`, `Series`), `crate
 | Legend | position, overlay, formatting, per-entry delete | position only |
 | Data labels | value, category, series, percentage, from cells, callouts, position | one on/off flag |
 | Gridlines | major/minor per axis, formatting | one on/off flag |
-| Axis options | min/max/units, log scale, reverse order, crossing point, display units, date axis, number format | **missing** (auto only) |
+| Axis options | min/max/units, log scale, reverse order, crossing point, display units, date axis, number format | min/max/major/minor units (Auto per setting), log scale base 10 and reverse order for the primary/secondary value axes, scatter value X and category reverse: Format Chart pane Axes section, `chart.set {xAxis/yAxis/y2Axis}`, XLSX `c:scaling`/`c:majorUnit`/`c:minorUnit` read and written. No crossing point, display units, date axis or axis number format; a 100% stacked axis stays fixed at 0–100% (reverse only) |
 | Multi-level category axis (a category range two or more columns wide beside the values: year beside month) | the outer levels grouped under the labels with separators | read (`multiLvlStrRef`), drawn (rows under the labels; columns beside them in bar charts; up to three outer levels), written back with Excel's level caches |
 | Doughnut hole size, first slice angle | 10–90% hole (Excel default 75%), 0–359° first slice | Format Chart pane sliders; read from and written to `c:holeSize` / `c:firstSliceAng`; documents saved before the setting existed keep their old 50% hole |
 | Secondary axis | any series | any combo series; a one-kind chart's secondary series keep their axis in XLSX |

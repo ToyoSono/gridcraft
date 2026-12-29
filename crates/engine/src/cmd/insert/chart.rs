@@ -299,6 +299,9 @@ pub fn build_chart(s: &Session, p: &Json) -> Result<(usize, Chart)> {
         first_slice_angle: 0,
         x_title: None,
         y_title: None,
+        x_axis: Default::default(),
+        y_axis: Default::default(),
+        y2_axis: Default::default(),
         source: (areas.len() == 1).then(|| format!("{}!{}", gridcraft_formula::quote_sheet(&sh.name), bounds.a1())),
         by_rows,
         pivot: None,
@@ -326,8 +329,60 @@ fn find_chart(s: &Session, p: &Json) -> Result<(usize, usize)> {
     idx.map(|i| (sheet, i)).ok_or_else(|| bad("chart", "no such chart"))
 }
 
+/// One axis object of `chart.set` (`xAxis`/`yAxis`/`y2Axis`) merged over `current`: a bound or
+/// unit present as a number sets it, present as `null` returns it to Auto, absent keeps it;
+/// `log`/`reverse` are booleans. The whole object as `null` resets the axis to Auto. Anything
+/// else, and any combination [`gridcraft_model::ChartAxis::validate`] refuses, is an error and
+/// the command changes nothing.
+fn axis_param(p: &Json, key: &str, current: gridcraft_model::ChartAxis) -> Result<Option<gridcraft_model::ChartAxis>> {
+    let Some(v) = p.get(key) else { return Ok(None) };
+    if v.is_null() {
+        return Ok(Some(gridcraft_model::ChartAxis::default()));
+    }
+    let Some(obj) = v.as_object() else {
+        return Err(bad("chart.set", format!("`{key}` must be an object or null")));
+    };
+    let mut axis = current;
+    for (k, v) in obj {
+        let bound = |slot: &mut Option<f64>| -> Result<()> {
+            match v {
+                Json::Null => *slot = None,
+                Json::Number(n) => *slot = Some(n.as_f64().ok_or_else(|| bad("chart.set", format!("`{key}.{k}` must be a number")))?),
+                _ => return Err(bad("chart.set", format!("`{key}.{k}` must be a number or null (Auto)"))),
+            }
+            Ok(())
+        };
+        match k.as_str() {
+            "min" => bound(&mut axis.min)?,
+            "max" => bound(&mut axis.max)?,
+            "majorUnit" => bound(&mut axis.major_unit)?,
+            "minorUnit" => bound(&mut axis.minor_unit)?,
+            "log" => axis.log = v.as_bool().ok_or_else(|| bad("chart.set", format!("`{key}.log` must be a boolean")))?,
+            "reverse" => axis.reverse = v.as_bool().ok_or_else(|| bad("chart.set", format!("`{key}.reverse` must be a boolean")))?,
+            _ => return Err(bad("chart.set", format!("unknown `{key}` setting `{k}`"))),
+        }
+    }
+    axis.validate().map_err(|e| bad("chart.set", e))?;
+    Ok(Some(axis))
+}
+
 pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
     let (si, ci) = find_chart(s, p)?;
+    // Axis settings are merged and validated before anything changes.
+    let current = s.doc()?.wb.sheet(si).and_then(|sh| sh.charts.get(ci)).cloned().ok_or_else(|| bad("chart", "no such chart"))?;
+    let x_axis = axis_param(p, "xAxis", current.x_axis)?;
+    let y_axis = axis_param(p, "yAxis", current.y_axis)?;
+    let y2_axis = axis_param(p, "y2Axis", current.y2_axis)?;
+    if let Some(x) = x_axis {
+        let kind = str_param(p, "type").map_or(current.kind, |t| chart_kind(t, str_param(p, "subtype").unwrap_or("")));
+        let value_x = matches!(kind, ChartKind::Scatter | ChartKind::ScatterLines | ChartKind::Bubble);
+        if !value_x && (x.min.is_some() || x.max.is_some() || x.major_unit.is_some() || x.minor_unit.is_some() || x.log) {
+            return Err(bad(
+                "chart.set",
+                "bounds, units and logarithmic scale need a value axis: this chart's horizontal axis is a category axis (only `reverse` applies)",
+            ));
+        }
+    }
     let at = cell_param_on(s, p, "at", si)?;
     let quartiles = p
         .get("quartiles")
@@ -394,6 +449,15 @@ pub(super) fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
         }
         if let Some(t) = p.get("yTitle") {
             c.y_title = t.as_str().map(str::to_string);
+        }
+        if let Some(axis) = x_axis {
+            c.x_axis = axis;
+        }
+        if let Some(axis) = y_axis {
+            c.y_axis = axis;
+        }
+        if let Some(axis) = y2_axis {
+            c.y2_axis = axis;
         }
         if let Some(at) = at {
             c.anchor.cell = at;
