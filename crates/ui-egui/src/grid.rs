@@ -213,6 +213,18 @@ pub enum Drag {
         corner: crate::objects::Handle,
         to: Option<RangeRef>,
     },
+    /// Dragging a selected connector's endpoint (`start` end or the other),
+    /// reattaching to a snap point or detaching.
+    ConnectorEnd {
+        id: u32,
+        start: bool,
+        stepped: bool,
+    },
+    /// Dragging an elbow connector's middle segment.
+    ConnectorBend {
+        id: u32,
+        stepped: bool,
+    },
 }
 
 /// The fill a left-drag of the handle just made, which the Auto Fill Options button can redo
@@ -418,6 +430,11 @@ pub struct GridState {
     /// Insert › Controls: the kind a click or drag on the grid places, and where the drag began
     /// (logical position).
     pub placing: Option<gridcraft_engine::model::ControlKind>,
+    /// Insert > Connector: the connector type the next drag draws
+    /// ("straight" | "elbow" | "curved"), and where that drag began
+    /// (sheet points + glue snapped there).
+    pub connector_tool: Option<String>,
+    pub connector_start: Option<((f32, f32), Option<gridcraft_engine::model::Glue>)>,
     pub place_start: Option<Pos2>,
     /// The horizontal scrollbar's track in the sheet tab bar (hit-testing for tests).
     pub hscroll: Option<Rect>,

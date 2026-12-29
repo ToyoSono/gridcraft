@@ -438,6 +438,77 @@ impl Sheet {
             .chain(self.slicers.iter_mut().map(|o| &mut o.anchor))
             .chain(self.controls.iter_mut().map(|o| &mut o.anchor))
     }
+    /// An anchor's box in sheet points: (x, y, width, height).
+    pub fn anchor_box(&self, a: &Anchor) -> (f32, f32, f32, f32) {
+        (self.col_left(a.cell.col) as f32 + a.dx, self.row_top(a.cell.row) as f32 + a.dy, a.width, a.height)
+    }
+    /// Sets an anchor's box from sheet points (x, y, width, height).
+    pub fn set_anchor_box(&self, a: &mut Anchor, b: (f32, f32, f32, f32)) {
+        let x = b.0.max(0.0);
+        let y = b.1.max(0.0);
+        let col = self.col_at(f64::from(x));
+        let row = self.row_at(f64::from(y));
+        a.cell = gridcraft_core::CellRef::new(row, col);
+        a.dx = x - self.col_left(col) as f32;
+        a.dy = y - self.row_top(row) as f32;
+        a.width = b.2.max(0.0);
+        a.height = b.3.max(0.0);
+    }
+    /// A shape's connection-site position in sheet points.
+    pub fn site_pos(&self, shape_id: u32, idx: u8) -> Option<(f32, f32)> {
+        let sh = self.shapes.iter().find(|s| s.id == shape_id)?;
+        let (x, y, w, h) = self.anchor_box(&sh.anchor);
+        let (fx, fy) = crate::preset::connection_sites()[usize::from(idx.min(7))];
+        // A rotated shape's sites turn with it.
+        let (mut px, mut py) = (x + fx * w, y + fy * h);
+        if sh.rotation != 0.0 {
+            let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+            let a = sh.rotation.to_radians();
+            let (dx, dy) = (px - cx, py - cy);
+            px = cx + dx * a.cos() - dy * a.sin();
+            py = cy + dx * a.sin() + dy * a.cos();
+        }
+        Some((px, py))
+    }
+    /// A connector's endpoints in sheet points, glued ends following their
+    /// shapes. `None` when the shape is not a connector.
+    pub fn connector_endpoints(&self, shape: &crate::features::Shape) -> Option<((f32, f32), (f32, f32))> {
+        let c = shape.format.connector.as_ref()?;
+        let (fs, fe) = c.free_endpoints(self.anchor_box(&shape.anchor));
+        let s = c.start.and_then(|g| self.site_pos(g.id, g.idx)).unwrap_or(fs);
+        let e = c.end.and_then(|g| self.site_pos(g.id, g.idx)).unwrap_or(fe);
+        Some((s, e))
+    }
+    /// Re-anchors every connector to its glued endpoints and detaches glue
+    /// whose shape is gone (the endpoint stays where it last was). Call after
+    /// objects move, resize or are deleted.
+    pub fn sync_connectors(&mut self) {
+        let mut updates: Vec<(u32, Anchor, bool, bool, bool, bool)> = Vec::new();
+        for sh in &self.shapes {
+            let Some(c) = &sh.format.connector else { continue };
+            let Some((s, e)) = self.connector_endpoints(sh) else { continue };
+            let start_ok = c.start.is_none_or(|g| self.shapes.iter().any(|x| x.id == g.id));
+            let end_ok = c.end.is_none_or(|g| self.shapes.iter().any(|x| x.id == g.id));
+            let mut a = sh.anchor;
+            self.set_anchor_box(&mut a, (s.0.min(e.0), s.1.min(e.1), (e.0 - s.0).abs(), (e.1 - s.1).abs()));
+            updates.push((sh.id, a, start_ok, end_ok, e.0 < s.0, e.1 < s.1));
+        }
+        for (id, a, start_ok, end_ok, fh, fv) in updates {
+            let Some(sh) = self.shapes.iter_mut().find(|x| x.id == id) else { continue };
+            sh.anchor = a;
+            if let Some(c) = &mut sh.format.connector {
+                if !start_ok {
+                    c.start = None;
+                }
+                if !end_ok {
+                    c.end = None;
+                }
+                c.flip_h = fh;
+                c.flip_v = fv;
+            }
+        }
+    }
+
     /// Displayed value of a cell: its own value, or a spilled value.
     pub fn value(&self, c: CellRef) -> Value {
         match self.cells.get(c) {

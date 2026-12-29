@@ -1090,6 +1090,9 @@ pub enum ShapeKind {
     /// An equation: `Shape::text` holds its LaTeX source, `Shape::line` its ink colour
     /// (`Color::Auto` for the sheet's text colour) and `Shape::math` its cached layout.
     Equation,
+    /// A connector (straight/elbow/curved) whose ends may glue to shapes;
+    /// details in `ShapeFormat::connector`.
+    Connector,
 }
 
 impl ShapeKind {
@@ -1107,6 +1110,7 @@ impl ShapeKind {
                 | ShapeKind::Arrow
                 | ShapeKind::TextBox
                 | ShapeKind::WordArt
+                | ShapeKind::Connector
         )
     }
 }
@@ -1128,6 +1132,26 @@ pub struct Shape {
     /// An equation's layout, rebuilt from `text` and never saved.
     #[serde(skip)]
     pub math: EquationCache,
+}
+
+impl Shape {
+    /// The DrawingML preset name this shape draws as.
+    pub fn preset_name(&self) -> &str {
+        if !self.format.preset.is_empty() {
+            return &self.format.preset;
+        }
+        match self.kind {
+            ShapeKind::RoundedRectangle => "roundRect",
+            ShapeKind::Ellipse => "ellipse",
+            ShapeKind::Triangle => "triangle",
+            ShapeKind::Line | ShapeKind::Arrow => "line",
+            ShapeKind::Connector => self.format.connector.as_ref().map_or("straightConnector1", |c| c.kind.prst()),
+            _ => "rect",
+        }
+    }
+    pub fn is_connector(&self) -> bool {
+        self.kind == ShapeKind::Connector || self.format.connector.is_some()
+    }
 }
 
 /// The laid-out form of an equation's LaTeX source. It is derived data: rebuilt by
@@ -1484,6 +1508,19 @@ pub struct ShapeFormat {
     pub anchor: Option<ShapeTextAnchor>,
     /// Paragraphs run right to left (`a:pPr rtl`).
     pub rtl: bool,
+    /// DrawingML preset geometry name (`a:prstGeom prst`); empty means the
+    /// legacy `ShapeKind` geometry.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub preset: String,
+    /// Preset adjustment fractions (`a:avLst` values / 100000).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub adj: Vec<f64>,
+    /// Connector data when the shape is a connector.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connector: Option<crate::preset::Connector>,
+    /// Line dash (`a:ln/a:prstDash`); empty is solid.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub dash: String,
 }
 
 impl ShapeFormat {

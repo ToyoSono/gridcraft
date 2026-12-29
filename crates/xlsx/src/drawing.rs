@@ -10,7 +10,10 @@ use std::fmt::Write as _;
 
 use craft_xlsx::{Anchor as CraftAnchor, Drawing as CraftDrawing, Item as CraftItem, Marker as CraftMarker, Placement as CraftPlacement};
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS};
-use gridcraft_model::{Anchor, AnchorMode, Color, Image, Shape, ShapeFormat, ShapeKind, ShapeTextAlign, ShapeTextAnchor, Sheet, Theme};
+use gridcraft_model::{
+    Anchor, AnchorMode, ArrowHead, Color, Connector, ConnectorKind, Glue, Image, Shape, ShapeFormat, ShapeKind, ShapeTextAlign, ShapeTextAnchor,
+    Sheet, Theme,
+};
 
 use crate::IoError;
 use crate::read::Ctx;
@@ -194,6 +197,7 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(
             CraftItem::Other(_) => {}
         }
     }
+    let mut saved_ids: Vec<(u64, u32)> = Vec::new();
     for (n, craft_a) in anchors.into_iter().chain(alt_anchors.iter()).enumerate() {
         let anchor = placement_to_anchor(&craft_a.placement, sheet);
         let n = n + 1;
@@ -286,7 +290,12 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(
                 }
                 "sp" | "cxnSp" => {
                     if let Some(s) = read_shape(obj, anchor, cx.shape_outline_theme.as_ref()) {
-                        let id = cx.drawing_object_id(saved_object_id(obj, "nvSpPr"));
+                        let nv = if obj.name == "cxnSp" { "nvCxnSpPr" } else { "nvSpPr" };
+                        let saved = saved_object_id(obj, nv);
+                        let id = cx.drawing_object_id(saved);
+                        if let Some(saved) = saved {
+                            saved_ids.push((saved, id));
+                        }
                         sheet.shapes.push(Shape { id, ..s });
                     }
                 }
@@ -295,6 +304,21 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(
             }
         }
     }
+    // Connector glue names shapes by their saved `cNvPr` id; remap to the
+    // ids this workbook gave them, detaching glue to shapes not read.
+    for sh in &mut sheet.shapes {
+        if let Some(c) = &mut sh.format.connector {
+            for end in [&mut c.start, &mut c.end] {
+                if let Some(g) = end {
+                    match saved_ids.iter().find(|(saved, _)| *saved == u64::from(g.id)) {
+                        Some((_, internal)) => g.id = *internal,
+                        None => *end = None,
+                    }
+                }
+            }
+        }
+    }
+    sheet.sync_connectors();
     Ok(())
 }
 
@@ -315,15 +339,28 @@ fn read_shape(obj: &El, anchor: Anchor, theme: Option<&OutlineTheme>) -> Option<
     let word_art = prst == "rect"
         && (tx_box || (sp.child("noFill").is_some() && ln.is_none_or(|l| l.child("solidFill").is_none())))
         && obj.path(&["txBody", "bodyPr", "prstTxWarp"]).is_some_and(|w| w.attr("prst") == Some("textNoShape"));
+    let is_cxn = obj.name == "cxnSp"
+        || matches!(
+            prst,
+            "straightConnector1"
+                | "bentConnector2"
+                | "bentConnector3"
+                | "bentConnector4"
+                | "bentConnector5"
+                | "curvedConnector2"
+                | "curvedConnector3"
+                | "curvedConnector4"
+                | "curvedConnector5"
+        );
     let kind = match prst {
         _ if word_art => ShapeKind::WordArt,
         _ if tx_box => ShapeKind::TextBox,
+        _ if is_cxn => ShapeKind::Connector,
         "roundRect" => ShapeKind::RoundedRectangle,
         "ellipse" => ShapeKind::Ellipse,
         "triangle" => ShapeKind::Triangle,
-        "line" | "straightConnector1" if arrow => ShapeKind::Arrow,
-        "line" | "straightConnector1" => ShapeKind::Line,
-        "rightArrow" => ShapeKind::Arrow,
+        "line" if arrow => ShapeKind::Arrow,
+        "line" => ShapeKind::Line,
         _ => ShapeKind::Rectangle,
     };
     // An equation: GridCraft's own source while the marker in the description still matches the
@@ -368,6 +405,54 @@ fn read_shape(obj: &El, anchor: Anchor, theme: Option<&OutlineTheme>) -> Option<
     format.no_fill = sp.child("noFill").is_some();
     format.no_line = outline.no_line;
     format.line_width_pt = outline.width_pt;
+    // Preset geometry beyond the legacy kinds, with its adjustments; an
+    // unknown preset keeps its name and draws as a bounding-box placeholder.
+    if !matches!(prst, "rect" | "roundRect" | "ellipse" | "triangle" | "line") && !is_cxn && !word_art && !tx_box {
+        format.preset = prst.to_string();
+    }
+    if let Some(av) = sp.child("prstGeom").and_then(|g| g.child("avLst")) {
+        format.adj = av
+            .kids("gd")
+            .filter_map(|gd| {
+                let f = gd.attr("fmla")?;
+                f.strip_prefix("val ")?.trim().parse::<f64>().ok().map(|v| v / 100000.0)
+            })
+            .collect();
+        if format.preset.is_empty() && matches!(prst, "roundRect") {
+            format.preset = prst.to_string();
+        }
+    }
+    format.dash = ln.and_then(|l| l.child("prstDash")).and_then(|d| d.attr("val")).unwrap_or("").to_string();
+    if format.dash == "solid" {
+        format.dash.clear();
+    }
+    if is_cxn {
+        let head = |tag: &str| ln.and_then(|l| l.child(tag)).and_then(|t| t.attr("type")).and_then(ArrowHead::parse).unwrap_or(ArrowHead::None);
+        let glue = |tag: &str| {
+            obj.path(&["nvCxnSpPr", "cNvCxnSpPr", tag]).and_then(|c| {
+                let id = c.attr("id")?.trim().parse::<u32>().ok()?;
+                let idx = c.attr("idx").and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0).min(7);
+                Some(Glue { id, idx })
+            })
+        };
+        let xfrm = sp.child("xfrm");
+        format.connector = Some(Connector {
+            kind: if prst.starts_with("bent") {
+                ConnectorKind::Elbow
+            } else if prst.starts_with("curved") {
+                ConnectorKind::Curved
+            } else {
+                ConnectorKind::Straight
+            },
+            start: glue("stCxn"),
+            end: glue("endCxn"),
+            flip_h: xfrm.is_some_and(|x| x.flag("flipH", false)),
+            flip_v: xfrm.is_some_and(|x| x.flag("flipV", false)),
+            head_start: head("headEnd"),
+            head_end: head("tailEnd"),
+            bend: format.adj.first().map(|v| *v as f32),
+        });
+    }
     let rotation = sp
         .child("xfrm")
         .and_then(|x| x.attr("rot"))
@@ -789,6 +874,42 @@ pub fn write_drawing(sheet: &Sheet, theme: &Theme, objs: &[Obj<'_>]) -> String {
     String::from_utf8_lossy(&dr.to_xml()).into_owned()
 }
 
+/// A shape's `a:ln`: colour, width, dash and connector/arrow heads.
+fn write_shape_line(s: &mut String, sh: &Shape, theme: &Theme) {
+    let line_c = srgb(&sh.line, theme);
+    let line_width = sh.format.stroke_width_pt();
+    if sh.format.no_line {
+        s.push_str("<a:ln><a:noFill/></a:ln>");
+    } else if line_c.is_some() || line_width.is_some() || sh.kind == ShapeKind::Arrow || sh.format.connector.is_some() || !sh.format.dash.is_empty() {
+        // The grid paints a line or arrow with no stored width 2 px thick (1.5 pt), so that is the
+        // width saved for it; it then looks the same after reopening.
+        let default_width = if matches!(sh.kind, ShapeKind::Line | ShapeKind::Arrow | ShapeKind::Connector) { 1.5 } else { 0.75 };
+        let width = craft_drawingml::pt_to_emu(line_width.unwrap_or(default_width));
+        let _ = write!(s, "<a:ln w=\"{width}\">");
+        match line_c {
+            Some(c) => {
+                let _ = write!(s, "<a:solidFill>{c}</a:solidFill>");
+            }
+            None if sh.kind == ShapeKind::Arrow => s.push_str("<a:solidFill><a:srgbClr val=\"000000\"/></a:solidFill>"),
+            None => {}
+        }
+        if !sh.format.dash.is_empty() {
+            let _ = write!(s, "<a:prstDash val=\"{}\"/>", esc_attr(&sh.format.dash));
+        }
+        if let Some(c) = &sh.format.connector {
+            if c.head_start != ArrowHead::None {
+                let _ = write!(s, "<a:headEnd type=\"{}\"/>", c.head_start.name());
+            }
+            if c.head_end != ArrowHead::None {
+                let _ = write!(s, "<a:tailEnd type=\"{}\"/>", c.head_end.name());
+            }
+        } else if sh.kind == ShapeKind::Arrow {
+            s.push_str("<a:tailEnd type=\"triangle\"/>");
+        }
+        s.push_str("</a:ln>");
+    }
+}
+
 fn write_plain_shape(s: &mut String, sh: &Shape, id: u64, name: usize, theme: &Theme) {
     let (prst, tx) = match sh.kind {
         ShapeKind::Rectangle => ("rect", false),
@@ -799,42 +920,55 @@ fn write_plain_shape(s: &mut String, sh: &Shape, id: u64, name: usize, theme: &T
         // Equations are written by `write_equation`; this arm keeps the match whole.
         ShapeKind::TextBox | ShapeKind::WordArt | ShapeKind::Equation => ("rect", true),
         ShapeKind::Icon | ShapeKind::Ink => ("rect", false),
+        ShapeKind::Connector => (sh.format.connector.as_ref().map_or("straightConnector1", |c| c.kind.prst()), false),
     };
+    let prst = if sh.format.preset.is_empty() { prst } else { sh.format.preset.as_str() };
     let shape_name = if sh.format.name.trim().is_empty() { format!("Shape {name}") } else { sh.format.name.clone() };
-    let _ = write!(
-        s,
-        "<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"{id}\" name=\"{}\"/><xdr:cNvSpPr{}/></xdr:nvSpPr><xdr:spPr>{}<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>",
-        esc_attr(&shape_name),
-        if tx { " txBox=\"1\"" } else { "" },
-        xfrm_rot(&sh.anchor, "a:xfrm", sh.rotation)
-    );
-    if let Some(c) = srgb(&sh.fill, theme) {
+    let av = if sh.format.adj.is_empty() {
+        "<a:avLst/>".to_string()
+    } else {
+        let gds: String = sh
+            .format
+            .adj
+            .iter()
+            .enumerate()
+            .map(|(i, v)| format!("<a:gd name=\"adj{}\" fmla=\"val {}\"/>", i + 1, (v * 100000.0).round() as i64))
+            .collect();
+        format!("<a:avLst>{gds}</a:avLst>")
+    };
+    if let Some(c) = &sh.format.connector {
+        // A connector: `xdr:cxnSp` with glue (`a:stCxn`/`a:endCxn` name the
+        // shape by its written `cNvPr` id, model id + 1) and flips.
+        let glue = |tag: &str, g: Option<Glue>| match g {
+            Some(g) => format!("<a:{tag} id=\"{}\" idx=\"{}\"/>", u64::from(g.id) + 1, g.idx),
+            None => String::new(),
+        };
+        let flips = format!("{}{}", if c.flip_h { " flipH=\"1\"" } else { "" }, if c.flip_v { " flipV=\"1\"" } else { "" });
+        let xfrm = xfrm_rot(&sh.anchor, "a:xfrm", sh.rotation).replacen("<a:xfrm", &format!("<a:xfrm{flips}"), 1);
+        let _ = write!(
+            s,
+            "<xdr:cxnSp macro=\"\"><xdr:nvCxnSpPr><xdr:cNvPr id=\"{id}\" name=\"{}\"/><xdr:cNvCxnSpPr>{}{}</xdr:cNvCxnSpPr></xdr:nvCxnSpPr><xdr:spPr>{xfrm}<a:prstGeom prst=\"{prst}\">{av}</a:prstGeom>",
+            esc_attr(&shape_name),
+            glue("stCxn", c.start),
+            glue("endCxn", c.end),
+        );
+    } else {
+        let _ = write!(
+            s,
+            "<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"{id}\" name=\"{}\"/><xdr:cNvSpPr{}/></xdr:nvSpPr><xdr:spPr>{}<a:prstGeom prst=\"{prst}\">{av}</a:prstGeom>",
+            esc_attr(&shape_name),
+            if tx { " txBox=\"1\"" } else { "" },
+            xfrm_rot(&sh.anchor, "a:xfrm", sh.rotation)
+        );
+    }
+    if sh.format.connector.is_some() {
+        s.push_str("<a:noFill/>");
+    } else if let Some(c) = srgb(&sh.fill, theme) {
         let _ = write!(s, "<a:solidFill>{c}</a:solidFill>");
     } else if sh.format.no_fill {
         s.push_str("<a:noFill/>");
     }
-    let line_c = srgb(&sh.line, theme);
-    let line_width = sh.format.stroke_width_pt();
-    if sh.format.no_line {
-        s.push_str("<a:ln><a:noFill/></a:ln>");
-    } else if line_c.is_some() || line_width.is_some() || sh.kind == ShapeKind::Arrow {
-        // The grid paints a line or arrow with no stored width 2 px thick (1.5 pt), so that is the
-        // width saved for it; it then looks the same after reopening.
-        let default_width = if matches!(sh.kind, ShapeKind::Line | ShapeKind::Arrow) { 1.5 } else { 0.75 };
-        let width = craft_drawingml::pt_to_emu(line_width.unwrap_or(default_width));
-        let _ = write!(s, "<a:ln w=\"{width}\">");
-        match line_c {
-            Some(c) => {
-                let _ = write!(s, "<a:solidFill>{c}</a:solidFill>");
-            }
-            None if sh.kind == ShapeKind::Arrow => s.push_str("<a:solidFill><a:srgbClr val=\"000000\"/></a:solidFill>"),
-            None => {}
-        }
-        if sh.kind == ShapeKind::Arrow {
-            s.push_str("<a:tailEnd type=\"triangle\"/>");
-        }
-        s.push_str("</a:ln>");
-    }
+    write_shape_line(s, sh, theme);
     s.push_str("</xdr:spPr>");
     // A WordArt with no text still writes its body, which carries the WordArt marker.
     if !sh.text.is_empty() || sh.kind == ShapeKind::WordArt {
@@ -880,7 +1014,7 @@ fn write_plain_shape(s: &mut String, sh: &Shape, id: u64, name: usize, theme: &T
         }
         s.push_str("</xdr:txBody>");
     }
-    s.push_str("</xdr:sp>");
+    s.push_str(if sh.format.connector.is_some() { "</xdr:cxnSp>" } else { "</xdr:sp>" });
 }
 
 /// A text run's `a:rPr` attributes (size, bold, italic) and children in schema order (outline,
