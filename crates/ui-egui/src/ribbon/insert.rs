@@ -28,21 +28,51 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
         }
     });
     let shapes = big_button(ui, Icon::Shapes, "Shapes", "Shapes", true);
-    anchor_keytip(app, ui, &shapes, &["insert.shape"]);
+    anchor_keytip(app, ui, &shapes, &["insert.shape", "insert.connector"]);
     egui::Popup::menu(&shapes).show(|ui| {
-        for (label, kind) in [
-            ("Rectangle", "rectangle"),
-            ("Rounded Rectangle", "roundedRectangle"),
-            ("Oval", "ellipse"),
-            ("Triangle", "triangle"),
-            ("Line", "line"),
-            ("Arrow", "arrow"),
-            ("Text Box", "textBox"),
-        ] {
-            if ui.button(label).clicked() {
-                act(app, "insert.shape", json!({"kind": kind}));
+        ui.set_width(340.0);
+        egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+            // Lines and connectors first, as in Excel's gallery.
+            ui.label(egui::RichText::new("Lines").strong());
+            ui.horizontal_wrapped(|ui| {
+                for (label, kind) in [("Line", "line"), ("Arrow", "arrow"), ("Text Box", "textBox")] {
+                    if ui.button(label).clicked() {
+                        act(app, "insert.shape", json!({"kind": kind}));
+                        ui.close();
+                    }
+                }
+                for (label, kind) in [("Straight Connector", "straight"), ("Elbow Connector", "elbow"), ("Curved Connector", "curved")] {
+                    if ui.button(label).on_hover_text("Drag on the sheet from one shape's snap point to another").clicked() {
+                        app.grid.connector_tool = Some(kind.to_string());
+                        app.grid.connector_start = None;
+                        ui.close();
+                    }
+                }
+            });
+            // Preset gallery grouped by category, each shape previewed.
+            let mut category = "";
+            for preset in gridcraft_engine::model::preset::PRESETS {
+                if preset.category != category {
+                    category = preset.category;
+                    ui.label(egui::RichText::new(category).strong());
+                }
+                ui.horizontal(|ui| {
+                    let (r, resp) = ui.allocate_exact_size(vec2(34.0, 26.0), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(r, 4.0, Tokens::get(ui.ctx()).hover);
+                    }
+                    paint_preset_preview(ui.painter(), r.shrink(3.0), preset.name, Tokens::get(ui.ctx()).text);
+                    if resp.on_hover_text(preset.label).clicked() {
+                        act(app, "insert.shape", json!({"preset": preset.name}));
+                        ui.close();
+                    }
+                    if ui.button(preset.label).clicked() {
+                        act(app, "insert.shape", json!({"preset": preset.name}));
+                        ui.close();
+                    }
+                });
             }
-        }
+        });
     });
     let icn = big_button(ui, Icon::Theme, "Icons", "Insert an icon", true);
     anchor_keytip(app, ui, &icn, &["insert.icons"]);
@@ -297,5 +327,25 @@ pub(super) fn draw(app: &mut SheetApp, ui: &mut Ui) {
     control_keytip(app, ui, &__k, "draw.inkToShape");
     if __k.clicked() {
         act(app, "draw.inkToShape", json!({}));
+    }
+}
+
+/// A preset shape's outline preview inside `r` for the Shapes gallery.
+fn paint_preset_preview(p: &egui::Painter, r: egui::Rect, name: &str, color: egui::Color32) {
+    use gridcraft_engine::model::preset;
+    let Some(subs) = preset::preset_subpaths(name, &[]) else { return };
+    let (pts, tris) = preset::triangulate_subpaths(&subs);
+    let at = |q: (f32, f32)| egui::pos2(r.left() + q.0 * r.width(), r.top() + q.1 * r.height());
+    let mut mesh = egui::Mesh::default();
+    for &q in &pts {
+        mesh.colored_vertex(at(q), color.gamma_multiply(0.35));
+    }
+    for t in tris {
+        mesh.add_triangle(t[0] as u32, t[1] as u32, t[2] as u32);
+    }
+    p.add(egui::Shape::mesh(mesh));
+    for sub in &subs {
+        let pts: Vec<egui::Pos2> = sub.iter().map(|&q| at(q)).collect();
+        p.add(egui::epaint::PathShape::closed_line(pts, egui::epaint::PathStroke::new(1.2, color)));
     }
 }

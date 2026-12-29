@@ -3006,3 +3006,62 @@ fn format_several_objects_and_refuses_what_an_object_cannot_take() {
     assert!(s.execute("object.format", json!({"kind": "shape", "id": a})).is_err(), "no property named");
     assert!(s.execute("object.format", json!({"kind": "shape", "id": 9999, "width": 10})).is_err());
 }
+
+#[test]
+fn preset_shapes_and_glued_connector_follow_move_and_detach_on_delete() {
+    let mut s = s();
+    let a = id_of(
+        &s.execute("insert.shape", json!({"preset": "flowChartProcess", "at": "B2", "width": 120, "height": 60, "text": "Start"})).unwrap(),
+        "shape",
+    );
+    let b = id_of(
+        &s.execute("insert.shape", json!({"preset": "flowChartDecision", "at": "B8", "width": 120, "height": 80, "text": "OK?"})).unwrap(),
+        "shape",
+    );
+    assert!(s.execute("insert.shape", json!({"preset": "noSuchPreset"})).is_err());
+    let c = id_of(
+        &s.execute(
+            "insert.connector",
+            json!({
+                "type": "elbow", "start": {"id": a, "idx": 2}, "end": {"id": b, "idx": 0}, "headEnd": "triangle", "dash": "dash"
+            }),
+        )
+        .unwrap(),
+        "connector",
+    );
+    let sh = sheet(&s, 0);
+    let conn = sh.shapes.iter().find(|x| x.id == c).unwrap();
+    assert_eq!(conn.format.connector.as_ref().unwrap().start.unwrap().id, a);
+    let (p1, p2) = sh.connector_endpoints(conn).unwrap();
+    assert_eq!(p1, sh.site_pos(a, 2).unwrap());
+    assert_eq!(p2, sh.site_pos(b, 0).unwrap());
+    // Moving the decision shape moves the glued end with it.
+    s.execute("object.move", json!({"kind": "shape", "id": b, "at": "F8"})).unwrap();
+    let sh = sheet(&s, 0);
+    let conn = sh.shapes.iter().find(|x| x.id == c).unwrap();
+    assert_eq!(sh.connector_endpoints(conn).unwrap().1, sh.site_pos(b, 0).unwrap());
+    // Copying shape + connector together remaps glue to the copies.
+    s.execute("object.copy", json!({"objects": [{"kind": "shape", "id": a}, {"kind": "shape", "id": b}, {"kind": "shape", "id": c}]})).unwrap();
+    let pasted = s.execute("object.paste", json!({})).unwrap();
+    let new_ids: Vec<u32> = pasted["objects"].as_array().unwrap().iter().map(|o| o["id"].as_u64().unwrap() as u32).collect();
+    let sh = sheet(&s, 0);
+    let copy = sh.shapes.iter().find(|x| x.id == new_ids[2]).unwrap();
+    let cc = copy.format.connector.as_ref().unwrap();
+    assert_eq!(cc.start.unwrap().id, new_ids[0]);
+    assert_eq!(cc.end.unwrap().id, new_ids[1]);
+    // Deleting a glued shape detaches, keeping the endpoint position.
+    let before = sheet(&s, 0).connector_endpoints(sheet(&s, 0).shapes.iter().find(|x| x.id == c).unwrap()).unwrap();
+    s.execute("object.delete", json!({"kind": "shape", "id": b})).unwrap();
+    let sh = sheet(&s, 0);
+    let conn = sh.shapes.iter().find(|x| x.id == c).expect("connector survives shape deletion");
+    assert!(conn.format.connector.as_ref().unwrap().end.is_none());
+    assert_eq!(sh.connector_endpoints(conn).unwrap().1, before.1);
+    // Format pane properties: connector type, arrowheads, dash, preset change.
+    s.execute("object.format", json!({"kind": "shape", "id": c, "connectorType": "curved", "headStart": "diamond", "dash": "dot"})).unwrap();
+    let conn = sheet(&s, 0).shapes.iter().find(|x| x.id == c).unwrap();
+    assert_eq!(conn.format.connector.as_ref().unwrap().kind, gridcraft_model::ConnectorKind::Curved);
+    assert_eq!(conn.format.dash, "dot");
+    s.execute("connector.setEnd", json!({"id": c, "end": "end", "x": 500, "y": 400, "glue": null})).unwrap();
+    let sh = sheet(&s, 0);
+    assert_eq!(sh.connector_endpoints(sh.shapes.iter().find(|x| x.id == c).unwrap()).unwrap().1, (500.0, 400.0));
+}

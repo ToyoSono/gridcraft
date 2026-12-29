@@ -306,3 +306,53 @@ fn an_ink_stroke_shows_no_resize_handles() {
     let r = rect(&h, id);
     assert!(!handle_at(&h, r.right_bottom()), "ink does not scale with its frame");
 }
+
+#[test]
+fn connector_tool_drags_between_snap_points_and_follows_shape_move() {
+    let mut session = Session::new();
+    session.new_workbook();
+    let a = session.execute("insert.shape", json!({"preset": "flowChartProcess", "at": "D3", "width": 160, "height": 70})).unwrap()["shape"]
+        .as_u64()
+        .unwrap() as u32;
+    let b = session.execute("insert.shape", json!({"preset": "flowChartDecision", "at": "D10", "width": 160, "height": 90})).unwrap()["shape"]
+        .as_u64()
+        .unwrap() as u32;
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(gridcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1200.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut SheetApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            SheetApp::new(session, Default::default()),
+        );
+    h.run_steps(4);
+    let from = {
+        let r = rect(&h, a);
+        egui::pos2(r.center().x, r.bottom())
+    };
+    let to = {
+        let r = rect(&h, b);
+        egui::pos2(r.center().x, r.top())
+    };
+    h.state_mut().grid.connector_tool = Some("elbow".into());
+    drag(&mut h, from, to);
+    h.run_steps(2);
+    let (conn_id, start, end) = {
+        let sh = h.state().session.doc().unwrap().wb.active().unwrap();
+        let c = sh.shapes.iter().find(|s| s.is_connector()).expect("connector created by drag");
+        let cc = c.format.connector.as_ref().unwrap();
+        (c.id, cc.start, cc.end)
+    };
+    assert_eq!(start.map(|g| (g.id, g.idx)), Some((a, 2)), "glued to process bottom site");
+    assert_eq!(end.map(|g| (g.id, g.idx)), Some((b, 0)), "glued to decision top site");
+    // Dragging the decision shape moves the glued endpoint with it.
+    let c = rect(&h, b).center();
+    drag(&mut h, c, c + vec2(90.0, 0.0));
+    h.run_steps(2);
+    let sh = h.state().session.doc().unwrap().wb.active().unwrap();
+    let conn = sh.shapes.iter().find(|s| s.id == conn_id).unwrap();
+    assert_eq!(sh.connector_endpoints(conn).unwrap().1, sh.site_pos(b, 0).unwrap());
+}

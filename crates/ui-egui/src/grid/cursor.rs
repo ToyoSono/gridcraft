@@ -60,7 +60,7 @@ fn drag_cursor(drag: &Drag, rtl: bool) -> Option<CursorIcon> {
         Drag::ResizeCol { .. } => Some(CursorIcon::ResizeColumn),
         Drag::ResizeRow { .. } => Some(CursorIcon::ResizeRow),
         Drag::Freeze { cols, .. } => Some(if *cols { CursorIcon::ResizeHorizontal } else { CursorIcon::ResizeVertical }),
-        Drag::Rotate { .. } => Some(CursorIcon::Crosshair),
+        Drag::Rotate { .. } | Drag::ConnectorEnd { .. } | Drag::ConnectorBend { .. } => Some(CursorIcon::Crosshair),
         Drag::Object { handle: Some(h), .. } | Drag::ChartData { corner: h, .. } => Some(h.cursor(rtl)),
     }
 }

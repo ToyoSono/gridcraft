@@ -152,7 +152,7 @@ pub(crate) fn show(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, sh: &gridcr
         }
     });
     let frame = geo.mirror_rect(crate::chartview::anchor_rect(geo, sh, &shape.anchor));
-    let full = crate::chartview::shape_text_rect(shape.kind, frame, geo.z).intersect(geo.cells);
+    let full = crate::chartview::shape_text_rect_preset(&shape.format.preset, shape.kind, frame, geo.z).intersect(geo.cells);
     if !full.is_positive() {
         ed.rect = None;
         app.text_box_editor = Some(ed);

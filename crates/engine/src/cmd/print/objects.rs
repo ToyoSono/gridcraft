@@ -277,36 +277,73 @@ fn draw_shape(pg: &mut Page, wb: &Workbook, shp: &gridcraft_model::Shape, b: &Bl
         let (dx, dy) = (px - cx, py - cy);
         [cx + dx * cs - dy * sn, cy + dx * sn + dy * cs]
     };
-    match shp.kind {
-        ShapeKind::Ellipse => {
-            let pts: Vec<[f32; 2]> = (0..72)
-                .map(|i| {
-                    let a = i as f32 / 72.0 * std::f32::consts::TAU;
-                    turn([x + w / 2.0 + w / 2.0 * a.cos(), y + h / 2.0 + h / 2.0 * a.sin()])
-                })
-                .collect();
-            pg.polygon(&pts, fill, line);
-        }
-        ShapeKind::Triangle => {
-            let pts = [[x + w / 2.0, y], [x + w, y + h], [x, y + h]].map(turn);
-            pg.polygon(&pts, fill, line);
-        }
-        ShapeKind::Line | ShapeKind::Arrow if shp.format.no_line => {}
-        ShapeKind::Line | ShapeKind::Arrow => {
-            let c = line.map(|l| l.0).or(fill).unwrap_or([0, 0, 0]);
-            let [x0, y0] = turn([x, y]);
-            let [x1, y1] = turn([x + w, y + h]);
-            pg.stroke_line(x0, y0, x1, y1, line_width.unwrap_or(b.k).max(0.3), c);
-            if shp.kind == ShapeKind::Arrow {
-                let ang = h.atan2(w);
-                let al = 8.0 * b.k;
-                let p = |da: f32| turn([x + w - al * (ang + da).cos(), y + h - al * (ang + da).sin()]);
-                pg.polygon(&[turn([x + w, y + h]), p(0.4), p(-0.4)], Some(c), None);
+    if let Some(c) = &shp.format.connector {
+        if !shp.format.no_line {
+            let col = line.map(|l| l.0).or(fill).unwrap_or([0, 0, 0]);
+            let (s, e) = c.free_endpoints((x, y, w, h));
+            let sd = c.start.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx));
+            let ed = c.end.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx));
+            let route = gridcraft_model::preset::connector_route(c.kind, s, e, sd, ed, c.bend);
+            for seg in route.windows(2) {
+                pg.stroke_line(seg[0].0, seg[0].1, seg[1].0, seg[1].1, line_width.unwrap_or(b.k).max(0.3), col);
+            }
+            for (head, tip, from) in [
+                (c.head_end, e, route.get(route.len().saturating_sub(2)).copied().unwrap_or(s)),
+                (c.head_start, s, route.get(1).copied().unwrap_or(e)),
+            ] {
+                let d = (tip.0 - from.0, tip.1 - from.1);
+                let l = (d.0 * d.0 + d.1 * d.1).sqrt().max(0.001);
+                let poly = gridcraft_model::preset::arrowhead_poly(head, tip, (d.0 / l, d.1 / l), 10.0 * b.k);
+                if poly.len() >= 3 {
+                    let pts: Vec<[f32; 2]> = poly.iter().map(|q| [q.0, q.1]).collect();
+                    pg.polygon(&pts, Some(col), None);
+                }
             }
         }
-        _ => {
-            let pts = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(turn);
-            pg.polygon(&pts, fill, line);
+    } else if !shp.format.preset.is_empty()
+        && let Some(subs) = gridcraft_model::preset::preset_subpaths(&shp.format.preset, &shp.format.adj)
+    {
+        let (pts, tris) = gridcraft_model::preset::triangulate_subpaths(&subs);
+        for t in &tris {
+            let tri: Vec<[f32; 2]> = t.iter().map(|&i| turn([x + pts[i].0 * w, y + pts[i].1 * h])).collect();
+            pg.polygon(&tri, fill, None);
+        }
+        for sub in &subs {
+            let outline: Vec<[f32; 2]> = sub.iter().map(|q| turn([x + q.0 * w, y + q.1 * h])).collect();
+            pg.polygon(&outline, None, line);
+        }
+    } else {
+        match shp.kind {
+            ShapeKind::Ellipse => {
+                let pts: Vec<[f32; 2]> = (0..72)
+                    .map(|i| {
+                        let a = i as f32 / 72.0 * std::f32::consts::TAU;
+                        turn([x + w / 2.0 + w / 2.0 * a.cos(), y + h / 2.0 + h / 2.0 * a.sin()])
+                    })
+                    .collect();
+                pg.polygon(&pts, fill, line);
+            }
+            ShapeKind::Triangle => {
+                let pts = [[x + w / 2.0, y], [x + w, y + h], [x, y + h]].map(turn);
+                pg.polygon(&pts, fill, line);
+            }
+            ShapeKind::Line | ShapeKind::Arrow if shp.format.no_line => {}
+            ShapeKind::Line | ShapeKind::Arrow => {
+                let c = line.map(|l| l.0).or(fill).unwrap_or([0, 0, 0]);
+                let [x0, y0] = turn([x, y]);
+                let [x1, y1] = turn([x + w, y + h]);
+                pg.stroke_line(x0, y0, x1, y1, line_width.unwrap_or(b.k).max(0.3), c);
+                if shp.kind == ShapeKind::Arrow {
+                    let ang = h.atan2(w);
+                    let al = 8.0 * b.k;
+                    let p = |da: f32| turn([x + w - al * (ang + da).cos(), y + h - al * (ang + da).sin()]);
+                    pg.polygon(&[turn([x + w, y + h]), p(0.4), p(-0.4)], Some(c), None);
+                }
+            }
+            _ => {
+                let pts = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(turn);
+                pg.polygon(&pts, fill, line);
+            }
         }
     }
     if shp.text.is_empty() {

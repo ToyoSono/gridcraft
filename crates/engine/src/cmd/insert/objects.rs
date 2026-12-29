@@ -145,6 +145,13 @@ fn validate_cell_picture(data: &[u8]) -> Result<&'static str> {
 }
 
 pub(super) fn insert_shape(s: &mut Session, p: &Json) -> Result<Json> {
+    let preset = str_param(p, "preset").map(str::to_string);
+    if let Some(name) = &preset
+        && gridcraft_model::preset::preset_info(name).is_none()
+        && gridcraft_model::preset::preset_subpaths(name, &[]).is_none()
+    {
+        return Err(bad("insert.shape", format!("unknown preset shape `{name}`")));
+    }
     let kind = match str_param(p, "kind").unwrap_or("rectangle") {
         "roundedRectangle" => ShapeKind::RoundedRectangle,
         "ellipse" | "oval" => ShapeKind::Ellipse,
@@ -181,7 +188,7 @@ pub(super) fn insert_shape(s: &mut Session, p: &Json) -> Result<Json> {
         fill,
         line,
         text: str_param(p, "text").unwrap_or("").into(),
-        format: Default::default(),
+        format: gridcraft_model::ShapeFormat { preset: preset.unwrap_or_default(), ..Default::default() },
         rotation: 0.0,
         math: Default::default(),
     };
@@ -189,6 +196,154 @@ pub(super) fn insert_shape(s: &mut Session, p: &Json) -> Result<Json> {
     edit(s, |cx| {
         cx.sheet_mut(sheet)?.shapes.push(shape);
         Ok(json!({"shape": id}))
+    })
+}
+
+fn glue_param(p: &Json, key: &str) -> Option<Option<gridcraft_model::Glue>> {
+    match p.get(key) {
+        None => None,
+        Some(Json::Null) => Some(None),
+        Some(v) => {
+            let id = v.get("id").and_then(Json::as_u64).and_then(|i| u32::try_from(i).ok())?;
+            let idx = v.get("idx").and_then(Json::as_u64).unwrap_or(3).min(7) as u8;
+            Some(Some(gridcraft_model::Glue { id, idx }))
+        }
+    }
+}
+
+/// `insert.connector`: a straight/elbow/curved connector between sheet points
+/// `x1,y1` and `x2,y2` (points), optionally glued (`start`/`end`: `{id, idx}`
+/// or null). Glued ends take their position from the shape.
+pub(super) fn insert_connector(s: &mut Session, p: &Json) -> Result<Json> {
+    use gridcraft_model::{ArrowHead, Connector, ConnectorKind};
+    let kind = ConnectorKind::parse(str_param(p, "type").unwrap_or("elbow"))
+        .ok_or_else(|| bad("insert.connector", "type must be straight, elbow or curved"))?;
+    let head = |key: &str, d: ArrowHead| -> Result<ArrowHead> {
+        match str_param(p, key) {
+            None => Ok(d),
+            Some(v) => {
+                ArrowHead::parse(v).ok_or_else(|| bad("insert.connector", format!("`{key}` must be none, arrow, triangle, diamond, oval or stealth")))
+            }
+        }
+    };
+    let d = s.doc()?;
+    let sheet = d.wb.active_sheet();
+    let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
+    if sh.is_protected() {
+        return Err(EngineError::Other(PROTECTED.into()));
+    }
+    let start = glue_param(p, "start").flatten();
+    let end = glue_param(p, "end").flatten();
+    for g in [start, end].into_iter().flatten() {
+        if !sh.shapes.iter().any(|x| x.id == g.id && !x.is_connector()) {
+            return Err(bad("insert.connector", "glued shape does not exist"));
+        }
+    }
+    let at = cell_param(s, p, "at")?.unwrap_or(d.selection.active);
+    let (bx, by) = (sh.col_left(at.col) as f32, sh.row_top(at.row) as f32);
+    let pt = |kx: &str, ky: &str, dx: f32, dy: f32| (f64_param(p, kx).map_or(bx + dx, |v| v as f32), f64_param(p, ky).map_or(by + dy, |v| v as f32));
+    let (mut p1, mut p2) = (pt("x1", "y1", 0.0, 48.0), pt("x2", "y2", 144.0, 48.0));
+    if let Some(g) = start {
+        p1 = sh.site_pos(g.id, g.idx).unwrap_or(p1);
+    }
+    if let Some(g) = end {
+        p2 = sh.site_pos(g.id, g.idx).unwrap_or(p2);
+    }
+    let id = s.next_object_id();
+    let mut anchor = Anchor { cell: at, dx: 0.0, dy: 0.0, width: 0.0, height: 0.0, mode: Default::default() };
+    sh.set_anchor_box(&mut anchor, (p1.0.min(p2.0), p1.1.min(p2.1), (p2.0 - p1.0).abs(), (p2.1 - p1.1).abs()));
+    let shape = Shape {
+        id,
+        kind: ShapeKind::Connector,
+        anchor,
+        fill: Color::Auto,
+        line: crate::cmd::format::color_param(p.get("line")).unwrap_or(Color::Theme(4, -250)),
+        text: str_param(p, "text").unwrap_or("").into(),
+        format: gridcraft_model::ShapeFormat {
+            connector: Some(Connector {
+                kind,
+                start,
+                end,
+                flip_h: p2.0 < p1.0,
+                flip_v: p2.1 < p1.1,
+                head_start: head("headStart", ArrowHead::None)?,
+                head_end: head("headEnd", ArrowHead::Arrow)?,
+                bend: f64_param(p, "bend").map(|v| v as f32),
+            }),
+            dash: str_param(p, "dash").unwrap_or("").into(),
+            ..Default::default()
+        },
+        rotation: 0.0,
+        math: Default::default(),
+    };
+    edit(s, |cx| {
+        let sh = cx.sheet_mut(sheet)?;
+        sh.shapes.push(shape);
+        sh.sync_connectors();
+        Ok(json!({"shape": id, "connector": id}))
+    })
+}
+
+/// `connector.setEnd`: drag one endpoint (`end`: "start"|"end") to sheet point
+/// `x,y`, gluing to `glue: {id, idx}` or detaching with `glue: null`.
+/// `bend` (0..1 or null) slides an elbow's middle segment.
+pub(super) fn connector_set_end(s: &mut Session, p: &Json) -> Result<Json> {
+    let id = u32_param(p, "id").ok_or_else(|| bad("connector.setEnd", "missing `id`"))?;
+    let which = str_param(p, "end").unwrap_or("end");
+    if !matches!(which, "start" | "end") {
+        return Err(bad("connector.setEnd", "`end` must be start or end"));
+    }
+    let d = s.doc()?;
+    let sheet = d.wb.active_sheet();
+    let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
+    let shape = sh.shapes.iter().find(|x| x.id == id && x.is_connector()).ok_or_else(|| bad("connector.setEnd", "no such connector"))?;
+    let (cur_s, cur_e) = sh.connector_endpoints(shape).unwrap_or(((0.0, 0.0), (0.0, 0.0)));
+    let glue = glue_param(p, "glue");
+    if let Some(Some(g)) = glue
+        && !sh.shapes.iter().any(|x| x.id == g.id && !x.is_connector())
+    {
+        return Err(bad("connector.setEnd", "glued shape does not exist"));
+    }
+    let target = match (f64_param(p, "x"), f64_param(p, "y")) {
+        (Some(x), Some(y)) => (x as f32, y as f32),
+        _ => match glue {
+            Some(Some(g)) => sh.site_pos(g.id, g.idx).unwrap_or(cur_e),
+            _ => {
+                if which == "start" {
+                    cur_s
+                } else {
+                    cur_e
+                }
+            }
+        },
+    };
+    let bend = p.get("bend").map(|v| v.as_f64().map(|b| b as f32));
+    edit(s, |cx| {
+        let sh = cx.sheet_mut(sheet)?;
+        // Free endpoint position first (anchor box from both ends), then glue.
+        let shape = sh.shapes.iter().find(|x| x.id == id).ok_or_else(|| bad("connector.setEnd", "no such connector"))?;
+        let (s0, e0) = sh.connector_endpoints(shape).unwrap_or((cur_s, cur_e));
+        let (ns, ne) = if which == "start" { (target, e0) } else { (s0, target) };
+        let mut anchor = shape.anchor;
+        sh.set_anchor_box(&mut anchor, (ns.0.min(ne.0), ns.1.min(ne.1), (ne.0 - ns.0).abs(), (ne.1 - ns.1).abs()));
+        let shape = sh.shapes.iter_mut().find(|x| x.id == id).ok_or_else(|| bad("connector.setEnd", "no such connector"))?;
+        shape.anchor = anchor;
+        if let Some(c) = &mut shape.format.connector {
+            c.flip_h = ne.0 < ns.0;
+            c.flip_v = ne.1 < ns.1;
+            if let Some(g) = glue {
+                if which == "start" {
+                    c.start = g;
+                } else {
+                    c.end = g;
+                }
+            }
+            if let Some(b) = bend {
+                c.bend = b;
+            }
+        }
+        sh.sync_connectors();
+        Ok(json!({"connector": id}))
     })
 }
 
@@ -358,11 +513,12 @@ fn insert_copies(
     sheet: usize,
     objects: &[crate::CopiedObject],
     carried: (&[crate::model::Macro], &[String]),
-    dx: f32,
-    dy: f32,
+    offset: (f32, f32),
+    keep_external_glue: bool,
     cmd: &str,
 ) -> Result<Vec<ObjRef>> {
     use crate::CopiedObject;
+    let (dx, dy) = offset;
     let (macros, missing_macros) = carried;
     // A slicer binds to a table on its own sheet (it holds no source sheet), so one copied
     // to a sheet without that table would be a dead card. Refuse the whole set before
@@ -537,6 +693,34 @@ fn insert_copies(
         anchor.dy += dy;
         made.push(ObjRef::new(kind, *id));
     }
+    // Connector glue: to a copied shape follows the copy; to a shape outside
+    // the set it stays only for a same-sheet duplicate, else detaches (the
+    // endpoint keeps its copied position).
+    {
+        let id_map: Vec<(u32, u32)> = objects
+            .iter()
+            .zip(&ids)
+            .filter_map(|(o, id)| match o {
+                CopiedObject::Shape(shape) => Some((shape.id, *id)),
+                _ => None,
+            })
+            .collect();
+        for copy in copies.iter_mut() {
+            if let CopiedObject::Shape(shape) = copy
+                && let Some(c) = &mut shape.format.connector
+            {
+                for end in [&mut c.start, &mut c.end] {
+                    if let Some(g) = end {
+                        match id_map.iter().find(|(old, _)| *old == g.id) {
+                            Some((_, new)) => g.id = *new,
+                            None if !keep_external_glue => *end = None,
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
     edit(s, |cx| {
         cx.wb.macros.extend(installs);
         let sh = cx.sheet_mut(sheet)?;
@@ -562,6 +746,7 @@ fn insert_copies(
                 CopiedObject::Control(control) => sh.controls.push(control),
             }
         }
+        sh.sync_connectors();
         Ok(())
     })?;
     Ok(made)
@@ -574,7 +759,7 @@ pub(super) fn duplicate_objects(s: &mut Session, p: &Json) -> Result<Json> {
     let (sheet, refs) = check_objects(s, &refs, "object.duplicate")?;
     let copies = clone_objects(s, sheet, &refs, "object.duplicate")?;
     let (dx, dy) = offset_param(p);
-    let made = insert_copies(s, sheet, &copies, (&[], &[]), dx, dy, "object.duplicate")?;
+    let made = insert_copies(s, sheet, &copies, (&[], &[]), (dx, dy), true, "object.duplicate")?;
     Ok(json!({"objects": made}))
 }
 
@@ -593,6 +778,7 @@ pub(super) fn copy_objects(s: &mut Session, p: &Json) -> Result<Json> {
             for o in &refs {
                 sh.remove_object(*o);
             }
+            sh.sync_connectors();
             Ok(())
         })?;
     }
@@ -735,7 +921,7 @@ pub(super) fn paste_objects(s: &mut Session, p: &Json) -> Result<Json> {
     let same_workbook = clip.source_doc == s.doc()?.uid;
     let macros: &[crate::model::Macro] = if same_workbook { &[] } else { &clip.macros };
     let missing_macros: &[String] = if same_workbook { &[] } else { &clip.missing_macros };
-    let made = insert_copies(s, sheet, &clip.objects, (macros, missing_macros), dx, dy, "object.paste")?;
+    let made = insert_copies(s, sheet, &clip.objects, (macros, missing_macros), (dx, dy), false, "object.paste")?;
     // A pasted form button carries its action: from an untrusted file it leaves the
     // destination untrusted, as a non-passive cell paste does. Passive objects (a picture,
     // a shape, a chart) carry nothing that runs and leave the trust alone.
@@ -878,6 +1064,7 @@ pub(super) fn delete_object(s: &mut Session, p: &Json) -> Result<Json> {
         for o in &refs {
             sh.remove_object(*o);
         }
+        sh.sync_connectors();
         // The single-object reply keeps its shape and the reference as
         // supplied — an equation deleted through its `shape` alias
         // replies `shape`, as it did before references were
@@ -946,6 +1133,7 @@ pub(super) fn move_object(s: &mut Session, p: &Json) -> Result<Json> {
                     a.dy = v.clamp(-MAX_OBJECT_OFFSET, MAX_OBJECT_OFFSET) as f32;
                 }
             }
+            sh.sync_connectors();
             Ok(Json::Null)
         });
     }
@@ -983,6 +1171,7 @@ pub(super) fn move_object(s: &mut Session, p: &Json) -> Result<Json> {
         {
             shape.rotation = r.rem_euclid(360.0) as f32;
         }
+        cx.sheet_mut(sheet)?.sync_connectors();
         Ok(Json::Null)
     })
 }
@@ -1129,6 +1318,34 @@ pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
         _ => return Err(bad("object.format", "`textAnchor` must be top, middle, bottom or null")),
     };
     let reset_size = bool_param(p, "resetSize").unwrap_or(false);
+    let preset = match str_param(p, "preset") {
+        None if p.get("preset").is_none() => None,
+        Some(name) if gridcraft_model::preset::preset_subpaths(name, &[]).is_some() => Some(name.to_string()),
+        _ => return Err(bad("object.format", "`preset` must be a DrawingML preset shape name")),
+    };
+    let conn_type = match str_param(p, "connectorType") {
+        None if p.get("connectorType").is_none() => None,
+        Some(v) => {
+            Some(gridcraft_model::ConnectorKind::parse(v).ok_or_else(|| bad("object.format", "`connectorType` must be straight, elbow or curved"))?)
+        }
+        _ => return Err(bad("object.format", "`connectorType` must be straight, elbow or curved")),
+    };
+    let head = |key: &str| -> Result<Option<gridcraft_model::ArrowHead>> {
+        match str_param(p, key) {
+            None if p.get(key).is_none() => Ok(None),
+            Some(v) => gridcraft_model::ArrowHead::parse(v)
+                .map(Some)
+                .ok_or_else(|| bad("object.format", format!("`{key}` must be none, arrow, triangle, diamond, oval or stealth"))),
+            _ => Err(bad("object.format", format!("`{key}` must be an arrowhead name"))),
+        }
+    };
+    let head_start = head("headStart")?;
+    let head_end = head("headEnd")?;
+    let dash = match str_param(p, "dash") {
+        None if p.get("dash").is_none() => None,
+        Some(v @ ("" | "solid" | "dash" | "sysDash" | "dot" | "sysDot" | "dashDot" | "lgDash")) => Some(v.to_string()),
+        _ => return Err(bad("object.format", "`dash` must be solid, dash, sysDash, dot, sysDot, dashDot or lgDash")),
+    };
     if reset_size && (width.is_some() || height.is_some()) {
         return Err(bad("object.format", "`resetSize` cannot be combined with `width` or `height`"));
     }
@@ -1149,12 +1366,22 @@ pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
         || italic.is_some()
         || align.is_some()
         || text_anchor.is_some()
+        || preset.is_some()
+        || conn_type.is_some()
+        || head_start.is_some()
+        || head_end.is_some()
+        || dash.is_some()
         || reset_size;
     if !any {
         return Err(bad("object.format", "name at least one property to change"));
     }
     // Which objects each property can apply to.
-    let shape_only = fill.is_some()
+    let shape_only = preset.is_some()
+        || conn_type.is_some()
+        || head_start.is_some()
+        || head_end.is_some()
+        || dash.is_some()
+        || fill.is_some()
         || rotation.is_some()
         || font.is_some()
         || font_size.is_some()
@@ -1294,6 +1521,7 @@ pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
                     if let Some(v) = text_anchor {
                         sp.format.anchor = v;
                     }
+                    apply_preset_connector_format(sp, &preset, &dash, conn_type, head_start, head_end);
                 }
                 ObjKind::Image => {
                     let Some(im) = sh.images.iter_mut().find(|v| v.id == o.id) else { continue };
@@ -1321,6 +1549,42 @@ pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
                 _ => {}
             }
         }
+        sh.sync_connectors();
         Ok(json!({"objects": refs}))
     })
+}
+
+/// `object.format`'s preset/connector/dash properties on one shape.
+fn apply_preset_connector_format(
+    sp: &mut Shape,
+    preset: &Option<String>,
+    dash: &Option<String>,
+    conn_type: Option<gridcraft_model::ConnectorKind>,
+    head_start: Option<gridcraft_model::ArrowHead>,
+    head_end: Option<gridcraft_model::ArrowHead>,
+) {
+    if let Some(name) = preset {
+        sp.format.preset = name.clone();
+        sp.format.adj.clear();
+        if sp.kind == ShapeKind::Connector {
+            sp.kind = ShapeKind::Rectangle;
+            sp.format.connector = None;
+        }
+    }
+    if let Some(v) = dash {
+        sp.format.dash = if v == "solid" { String::new() } else { v.clone() };
+    }
+    if conn_type.is_some() || head_start.is_some() || head_end.is_some() {
+        let c = sp.format.connector.get_or_insert_with(Default::default);
+        if let Some(t) = conn_type {
+            c.kind = t;
+        }
+        if let Some(h) = head_start {
+            c.head_start = h;
+        }
+        if let Some(h) = head_end {
+            c.head_end = h;
+        }
+        sp.kind = ShapeKind::Connector;
+    }
 }

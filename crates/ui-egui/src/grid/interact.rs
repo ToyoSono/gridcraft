@@ -134,6 +134,9 @@ pub(super) fn interact(
     if handle_draw_tool(app, &input) {
         return;
     }
+    if handle_connector_tool(app, &input) {
+        return;
+    }
     // A plain click on a slicer value tile toggles it (Ctrl/Cmd for multi-select); the clear
     // button resets it. Runs before the generic object select/drag so tiles stay clickable, but
     // only when the slicer is what the press lands on: a form control over a tile (Ctrl or
@@ -168,6 +171,12 @@ pub(super) fn interact(
     if primary_drag || primary_clicked {
         // A drag is recognised only after the pointer has moved, so grab the object where the press began.
         let at = if primary_drag { pointer.press_origin().map(|p| geo.mirror_pos(p)).or(pos) } else { pos };
+        if primary_drag
+            && let Some(p) = at
+            && connector_handle_press(app, geo, sh, p)
+        {
+            return;
+        }
         if primary_drag
             && let Some(p) = at
             && let Some((obj, rect)) = crate::chartview::selected_rotate(app, geo, sh, p)
@@ -452,6 +461,95 @@ fn drag_header_selection(app: &mut SheetApp, area: RangeRef, active: CellRef) {
     {
         doc.selection.anchor = anchor;
     }
+}
+
+/// Insert > Connector: drag from a point (snapping to a shape's connection
+/// site) to another; the release creates the connector, glued where snapped.
+/// Esc or a click without dragging cancels.
+fn handle_connector_tool(app: &mut SheetApp, input: &InteractionInput<'_>) -> bool {
+    let Some(kind) = app.grid.connector_tool.clone() else { return false };
+    if !input.in_cells {
+        return false;
+    }
+    input.context.set_cursor_icon(CursorIcon::Crosshair);
+    if crate::framework::consume_escape(&input.context) {
+        app.grid.connector_tool = None;
+        app.grid.connector_start = None;
+        return true;
+    }
+    let (geo, sh, resp) = (input.geo, input.sheet, input.response);
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(p) = input.press_origin.map(|p| geo.mirror_pos(p)).or(input.position)
+    {
+        let q = crate::chartview::screen_to_sheet(geo, sh, p);
+        let glue = crate::chartview::snap_site(geo, sh, q, 14.0);
+        let at = glue.and_then(|g| sh.site_pos(g.id, g.idx)).unwrap_or(q);
+        app.grid.connector_start = Some((at, glue));
+    }
+    if let (Some((start, start_glue)), Some(p)) = (app.grid.connector_start, input.position) {
+        let q = crate::chartview::screen_to_sheet(geo, sh, p);
+        let glue = crate::chartview::snap_site(geo, sh, q, 14.0);
+        let end = glue.and_then(|g| sh.site_pos(g.id, g.idx)).unwrap_or(q);
+        let ck = gridcraft_engine::model::ConnectorKind::parse(&kind).unwrap_or_default();
+        let sd = start_glue.map_or((0.0, 0.0), |g| gridcraft_engine::model::preset::site_dir(g.idx));
+        let ed = glue.map_or((0.0, 0.0), |g| gridcraft_engine::model::preset::site_dir(g.idx));
+        let route = gridcraft_engine::model::preset::connector_route(ck, start, end, sd, ed, None);
+        let pts: Vec<Pos2> = route.iter().map(|&r| geo.mirror_pos(crate::chartview::sheet_to_screen(geo, sh, r))).collect();
+        let accent = Tokens::get(&input.context).accent;
+        for seg in pts.windows(2) {
+            input.ui.painter().line_segment([seg[0], seg[1]], Stroke::new(2.0, accent));
+        }
+        if resp.drag_stopped() {
+            app.grid.connector_tool = None;
+            app.grid.connector_start = None;
+            if (end.0 - start.0).abs() + (end.1 - start.1).abs() > 2.0 {
+                let glue_json = |g: Option<gridcraft_engine::model::Glue>| g.map(|g| json!({"id": g.id, "idx": g.idx}));
+                if let Ok(v) = app.run(
+                    "insert.connector",
+                    json!({
+                        "type": kind, "x1": start.0, "y1": start.1, "x2": end.0, "y2": end.1,
+                        "start": glue_json(start_glue), "end": glue_json(glue),
+                    }),
+                ) && let Some(id) = v["connector"].as_u64()
+                {
+                    app.selected_objects = vec![ObjRef::new(ObjKind::Shape, id as u32)];
+                }
+            }
+        }
+    }
+    true
+}
+
+/// A press on a selected connector's endpoint or elbow bend handle starts
+/// that drag instead of moving/resizing the connector.
+fn connector_handle_press(app: &mut SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> bool {
+    for o in app.selected_objects.clone() {
+        let Some(sp) = sh.shapes.iter().find(|s| s.id == o.id && s.is_connector()) else { continue };
+        let Some((a, b)) = sh.connector_endpoints(sp) else { continue };
+        for (q, start) in [(a, true), (b, false)] {
+            if crate::chartview::sheet_to_screen(geo, sh, q).distance(p) <= 9.0 {
+                app.grid.drag = Drag::ConnectorEnd { id: sp.id, start, stepped: false };
+                return true;
+            }
+        }
+        if let Some(c) = &sp.format.connector
+            && c.kind == gridcraft_engine::model::ConnectorKind::Elbow
+        {
+            let sd = c.start.map_or((0.0, 0.0), |g| gridcraft_engine::model::preset::site_dir(g.idx));
+            let ed = c.end.map_or((0.0, 0.0), |g| gridcraft_engine::model::preset::site_dir(g.idx));
+            let route = gridcraft_engine::model::preset::connector_route(c.kind, a, b, sd, ed, c.bend);
+            if route.len() >= 4 {
+                let m = route[route.len() / 2 - 1];
+                let n = route[route.len() / 2];
+                let mid = crate::chartview::sheet_to_screen(geo, sh, ((m.0 + n.0) / 2.0, (m.1 + n.1) / 2.0));
+                if mid.distance(p) <= 9.0 {
+                    app.grid.drag = Drag::ConnectorBend { id: sp.id, stepped: false };
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn handle_draw_tool(app: &mut SheetApp, input: &InteractionInput<'_>) -> bool {
@@ -1033,6 +1131,51 @@ fn handle_dragging(app: &mut SheetApp, input: &InteractionInput<'_>) {
                 scroll_by(app, auto);
             }
             Drag::Object { .. } => drag_object(app, geo, sh, p),
+            Drag::ConnectorEnd { id, start, stepped } => {
+                let q = crate::chartview::screen_to_sheet(geo, sh, p);
+                let glue = crate::chartview::snap_site(geo, sh, q, 14.0);
+                let (x, y) = glue.and_then(|g| sh.site_pos(g.id, g.idx)).unwrap_or(q);
+                let revision = app.session.active().map(|d| d.revision);
+                let _ = app.session.run(
+                    "connector.setEnd",
+                    json!({
+                        "id": id, "end": if start { "start" } else { "end" }, "x": x, "y": y,
+                        "glue": glue.map(|g| json!({"id": g.id, "idx": g.idx})),
+                    }),
+                );
+                if stepped {
+                    coalesce_last_undo(app);
+                } else if app.session.active().map(|d| d.revision) != revision {
+                    app.grid.drag = Drag::ConnectorEnd { id, start, stepped: true };
+                }
+            }
+            Drag::ConnectorBend { id, stepped } => {
+                if let Some(sp) = sh.shapes.iter().find(|x| x.id == id && x.is_connector())
+                    && let Some((a, b)) = sh.connector_endpoints(sp)
+                {
+                    let q = crate::chartview::screen_to_sheet(geo, sh, p);
+                    // Bend fraction along the dominant run between the ends.
+                    let bend = if (b.0 - a.0).abs() >= (b.1 - a.1).abs() {
+                        if (b.0 - a.0).abs() < 0.01 { 0.5 } else { (q.0 - a.0) / (b.0 - a.0) }
+                    } else if (b.1 - a.1).abs() < 0.01 {
+                        0.5
+                    } else {
+                        (q.1 - a.1) / (b.1 - a.1)
+                    };
+                    let revision = app.session.active().map(|d| d.revision);
+                    let _ = app.session.run(
+                        "connector.setEnd",
+                        json!({
+                            "id": id, "end": "end", "bend": bend.clamp(0.0, 1.0),
+                        }),
+                    );
+                    if stepped {
+                        coalesce_last_undo(app);
+                    } else if app.session.active().map(|d| d.revision) != revision {
+                        app.grid.drag = Drag::ConnectorBend { id, stepped: true };
+                    }
+                }
+            }
             Drag::Rotate { obj, rect, .. } => rotate_object(app, obj, rect, p, input.modifiers.shift),
             Drag::ChartData { .. } => {
                 drag_chart_data(app, geo, sh, p);

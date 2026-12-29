@@ -720,6 +720,53 @@ fn format_object(app: &mut SheetApp, ui: &mut Ui) {
             }
         });
     }
+    if !shapes.is_empty() && images.is_empty() {
+        let conn = shapes[0].format.connector.clone();
+        egui::CollapsingHeader::new(if conn.is_some() { "Connector" } else { "Line Style" }).default_open(true).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Dash");
+                for (label, v) in [("Solid", "solid"), ("Dash", "dash"), ("Dot", "dot"), ("Dash-dot", "dashDot"), ("Long dash", "lgDash")] {
+                    let cur = shapes[0].format.dash == v || (v == "solid" && shapes[0].format.dash.is_empty());
+                    if ui.selectable_label(cur, label).clicked() {
+                        run(app, one("dash", json!(v)));
+                    }
+                }
+            });
+            if let Some(c) = &conn {
+                ui.horizontal(|ui| {
+                    ui.label("Type");
+                    for (label, v) in [("Straight", "straight"), ("Elbow", "elbow"), ("Curved", "curved")] {
+                        if ui.selectable_label(c.kind.name() == v, label).clicked() {
+                            run(app, one("connectorType", json!(v)));
+                        }
+                    }
+                });
+                for (label, key, cur) in [("Start arrowhead", "headStart", c.head_start), ("End arrowhead", "headEnd", c.head_end)] {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        for (l, v) in [
+                            ("None", "none"),
+                            ("Arrow", "arrow"),
+                            ("Triangle", "triangle"),
+                            ("Diamond", "diamond"),
+                            ("Circle", "oval"),
+                            ("Stealth", "stealth"),
+                        ] {
+                            if ui.selectable_label(cur.name() == v, l).clicked() {
+                                run(app, one(key, json!(v)));
+                            }
+                        }
+                    });
+                }
+                let glued = |g: Option<gridcraft_engine::model::Glue>| match g {
+                    Some(g) => format!("glued to shape {} site {}", g.id, g.idx),
+                    None => "free".to_string(),
+                };
+                ui.label(format!("Start: {} · End: {}", glued(c.start), glued(c.end)));
+                ui.label("Drag an endpoint on the sheet to reattach or detach it.");
+            }
+        });
+    }
     if !images.is_empty() && shapes.is_empty() {
         egui::CollapsingHeader::new("Border").default_open(true).show(ui, |ui| {
             let border = images[0].line.map(|c| c.resolve(&theme).map(theme::color32).unwrap_or(Color32::BLACK));

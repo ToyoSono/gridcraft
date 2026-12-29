@@ -293,6 +293,60 @@ fn shape_text_svg(shape: &Shape, wb: &Workbook, w: f32, h: f32) -> String {
 fn shape_svg(shape: &Shape, wb: &Workbook, w: f32, h: f32) -> String {
     let paint = paint_attrs(shape, wb);
     let mut out = String::new();
+    if let Some(c) = &shape.format.connector {
+        if !shape.format.no_line {
+            let color = hex_of(shape.line, wb).unwrap_or_else(|| "#000000".into());
+            let width = shape.format.stroke_width_pt().unwrap_or(1.5).clamp(0.1, 100.0);
+            let (s, e) = c.free_endpoints((0.0, 0.0, w, h));
+            let sd = c.start.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx));
+            let ed = c.end.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx));
+            let route = gridcraft_model::preset::connector_route(c.kind, s, e, sd, ed, c.bend);
+            let points: Vec<String> = route.iter().map(|q| format!("{},{}", num(q.0), num(q.1))).collect();
+            let dash = gridcraft_model::preset::dash_pattern(&shape.format.dash)
+                .map_or(String::new(), |(a, b)| format!(" stroke-dasharray=\"{},{}\"", num(a), num(b)));
+            let _ = write!(
+                out,
+                "<polyline points=\"{}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{}\"{dash}/>",
+                points.join(" "),
+                num(width as f32)
+            );
+            for (head, tip, from) in [
+                (c.head_end, e, route.get(route.len().saturating_sub(2)).copied().unwrap_or(s)),
+                (c.head_start, s, route.get(1).copied().unwrap_or(e)),
+            ] {
+                let d = (tip.0 - from.0, tip.1 - from.1);
+                let l = (d.0 * d.0 + d.1 * d.1).sqrt().max(0.001);
+                let poly = gridcraft_model::preset::arrowhead_poly(head, tip, (d.0 / l, d.1 / l), 12.0);
+                if poly.len() >= 3 {
+                    let pts: Vec<String> = poly.iter().map(|q| format!("{},{}", num(q.0), num(q.1))).collect();
+                    let _ = write!(out, "<polygon points=\"{}\" fill=\"{color}\"/>", pts.join(" "));
+                }
+            }
+        }
+        out.push_str(&shape_text_svg(shape, wb, w, h));
+        return out;
+    }
+    if !shape.format.preset.is_empty() {
+        match gridcraft_model::preset::preset_subpaths(&shape.format.preset, &shape.format.adj) {
+            Some(subs) => {
+                let mut d = String::new();
+                for sub in &subs {
+                    for (i, q) in sub.iter().enumerate() {
+                        let _ = write!(d, "{}{},{} ", if i == 0 { "M" } else { "L" }, num(q.0 * w), num(q.1 * h));
+                    }
+                    d.push_str("Z ");
+                }
+                let dash = gridcraft_model::preset::dash_pattern(&shape.format.dash)
+                    .map_or(String::new(), |(a, b)| format!(" stroke-dasharray=\"{},{}\"", num(a), num(b)));
+                let _ = write!(out, "<path d=\"{d}\" fill-rule=\"evenodd\"{paint}{dash}/>");
+            }
+            None => {
+                let _ = write!(out, "<rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\"{paint}/>", num(w), num(h));
+            }
+        }
+        out.push_str(&shape_text_svg(shape, wb, w, h));
+        return out;
+    }
     match shape.kind {
         ShapeKind::Ellipse => {
             let _ = write!(out, "<ellipse cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"{}\"{paint}/>", num(w / 2.0), num(h / 2.0), num(w / 2.0), num(h / 2.0));
@@ -357,7 +411,7 @@ fn shape_svg(shape: &Shape, wb: &Workbook, w: f32, h: f32) -> String {
                 esc(&shape.text)
             );
         }
-        ShapeKind::Rectangle | ShapeKind::TextBox | ShapeKind::WordArt | ShapeKind::Equation => {
+        ShapeKind::Rectangle | ShapeKind::TextBox | ShapeKind::WordArt | ShapeKind::Equation | ShapeKind::Connector => {
             let _ = write!(out, "<rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\"{paint}/>", num(w), num(h));
         }
     }
@@ -535,6 +589,58 @@ fn shape_prims(shape: &Shape, wb: &Workbook, rect: Rect, scale: f32) -> Vec<Prim
             dash: false,
         }],
     };
+    if let Some(c) = &shape.format.connector {
+        if shape.format.no_line {
+            return Vec::new();
+        }
+        let color = line.or(fill).unwrap_or([0, 0, 0, 255]);
+        let width = (shape.format.stroke_width_pt().unwrap_or(1.5).clamp(0.1, 100.0) as f32) * scale;
+        let (s, e) = c.free_endpoints((x, y, w, h));
+        let sd = c.start.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx));
+        let ed = c.end.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx));
+        let route = gridcraft_model::preset::connector_route(c.kind, s, e, sd, ed, c.bend);
+        let mut prims = vec![Prim::Line {
+            pts: route.iter().map(|q| [q.0, q.1]).collect(),
+            color,
+            width,
+            dash: gridcraft_model::preset::dash_pattern(&shape.format.dash).is_some(),
+        }];
+        for (head, tip, from) in
+            [(c.head_end, e, route.get(route.len().saturating_sub(2)).copied().unwrap_or(s)), (c.head_start, s, route.get(1).copied().unwrap_or(e))]
+        {
+            let d = (tip.0 - from.0, tip.1 - from.1);
+            let l = (d.0 * d.0 + d.1 * d.1).sqrt().max(0.001);
+            let poly = gridcraft_model::preset::arrowhead_poly(head, tip, (d.0 / l, d.1 / l), 12.0 * scale);
+            if poly.len() >= 3 {
+                prims.push(Prim::Polygon { pts: poly.iter().map(|q| [q.0, q.1]).collect(), fill: color, stroke: None });
+            }
+        }
+        return prims;
+    }
+    if !shape.format.preset.is_empty()
+        && let Some(subs) = gridcraft_model::preset::preset_subpaths(&shape.format.preset, &shape.format.adj)
+    {
+        let (pts, tris) = gridcraft_model::preset::triangulate_subpaths(&subs);
+        let mut prims: Vec<Prim> = Vec::new();
+        if let Some(f) = fill {
+            for t in &tris {
+                prims.push(Prim::Polygon { pts: t.iter().map(|&i| turn([x + pts[i].0 * w, y + pts[i].1 * h])).collect(), fill: f, stroke: None });
+            }
+        }
+        for sub in &subs {
+            let mut line_pts: Vec<[f32; 2]> = sub.iter().map(|q| turn([x + q.0 * w, y + q.1 * h])).collect();
+            if let Some(first) = line_pts.first().copied() {
+                line_pts.push(first);
+            }
+            prims.push(Prim::Line {
+                pts: line_pts,
+                color: line.unwrap_or([0, 0, 0, 0]),
+                width: stroke.map(|(_, s)| s).unwrap_or(0.0),
+                dash: gridcraft_model::preset::dash_pattern(&shape.format.dash).is_some(),
+            });
+        }
+        return prims;
+    }
     match shape.kind {
         ShapeKind::Ellipse => {
             let pts: Vec<[f32; 2]> = (0..48)

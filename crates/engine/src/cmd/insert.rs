@@ -28,8 +28,8 @@ use chart::{chart_delete, chart_set, chart_switch, insert_chart};
 use cond_format::{add_cf, clear_cf, insert_icon, manage_cf};
 use links::{comment, delete_comment, insert_link, open_link, reply_comment, resolve_comment, show_note};
 use objects::{
-    copy_external_objects, copy_objects, delete_object, duplicate_objects, format_objects, insert_picture, insert_shape, insert_sparkline,
-    move_object, paste_external_objects, paste_objects, set_anchor_mode, shape_set_text,
+    connector_set_end, copy_external_objects, copy_objects, delete_object, duplicate_objects, format_objects, insert_connector, insert_picture,
+    insert_shape, insert_sparkline, move_object, paste_external_objects, paste_objects, set_anchor_mode, shape_set_text,
 };
 use table::{format_as_table, insert_table, table_convert, table_flag, table_rename, table_style, table_total_fn};
 pub fn specs() -> Vec<CommandSpec> {
@@ -143,7 +143,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Shapes",
             ["Insert", "Illustrations"],
             None,
-            "{kind: rectangle|roundedRectangle|ellipse|triangle|line|arrow|textBox, at?, width?, height?, text?, fill?, line?}",
+            "{kind: rectangle|roundedRectangle|ellipse|triangle|line|arrow|textBox, preset?: DrawingML preset name (diamond, flowChartDecision, star5, …), at?, width?, height?, text?, fill?, line?}",
             has_doc,
             insert_shape
         ),
@@ -161,6 +161,24 @@ pub fn specs() -> Vec<CommandSpec> {
             &with(p, "kind", json!("textBox"))
         )),
         cmd!("shape.setText", "Edit Text", [], None, "{id: shape id, text: string}", has_doc, shape_set_text),
+        cmd!(
+            "insert.connector",
+            "Connector",
+            ["Insert", "Illustrations"],
+            None,
+            "{type?: straight|elbow|curved, x1?, y1?, x2?, y2? (sheet points), start?: {id, idx} | null, end?: {id, idx} | null, headStart?, headEnd?: none|arrow|triangle|diamond|oval|stealth, dash?, line?, text?}",
+            has_doc,
+            insert_connector
+        ),
+        cmd!(
+            "connector.setEnd",
+            "Connector Endpoint",
+            [],
+            None,
+            "{id, end: start|end, x?, y? (sheet points), glue?: {id, idx} | null, bend?: 0..1 | null}",
+            has_doc,
+            connector_set_end
+        ),
         cmd!(
             "object.delete",
             "Delete Object",

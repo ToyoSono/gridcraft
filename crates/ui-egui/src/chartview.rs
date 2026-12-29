@@ -204,6 +204,20 @@ fn area_mesh(v: &[Pos2], col: Color32) -> egui::Mesh {
 /// for a triangle, and given a line's height about its middle for a line or arrow (whose
 /// frame may be flat). Painting and the in-place editor share it, so text does not jump
 /// when editing starts or ends.
+pub(crate) fn shape_text_rect_preset(preset: &str, kind: ShapeKind, r: Rect, z: f32) -> Rect {
+    if !preset.is_empty() {
+        let (l, t, rr, b) = gridcraft_engine::model::preset::preset_text_insets(preset);
+        let inner = Rect::from_min_max(
+            pos2(r.left() + l * r.width(), r.top() + t * r.height()),
+            pos2(r.right() - rr * r.width(), r.bottom() - b * r.height()),
+        );
+        if inner.is_positive() {
+            return inner;
+        }
+    }
+    shape_text_rect(kind, r, z)
+}
+
 pub(crate) fn shape_text_rect(kind: ShapeKind, r: Rect, z: f32) -> Rect {
     let inset = vec2(7.2, 3.6) * z;
     let inner = Rect::from_min_max(r.min + inset, r.max - inset);
@@ -234,7 +248,7 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
     // Default 14 px (as before); a set size is in points.
     let size = f.font_size.map_or(14.0, |pt| pt * 96.0 / 72.0).clamp(1.0, 2000.0) * z;
     let family = theme::cell_family(f.font.as_deref().unwrap_or(""), f.bold, f.italic);
-    let tr = shape_text_rect(sp.kind, r, z);
+    let tr = shape_text_rect_preset(&sp.format.preset, sp.kind, r, z);
     let width = tr.width().max(1.0);
     let mut job = egui::text::LayoutJob::simple(sp.text.clone(), FontId::new(size, family), color, width);
     job.halign = match align {
@@ -319,6 +333,207 @@ pub(crate) fn objects_hidden(wb: &Workbook) -> bool {
     wb.show_objects == gridcraft_engine::model::ShowObjects::None
 }
 
+/// Paints a preset shape (triangulated fill, even-odd holes, dashed outline)
+/// or a connector (routed polyline, arrowheads, dash). Unknown presets draw
+/// a bounding-box placeholder.
+#[allow(clippy::too_many_arguments)]
+fn paint_preset_or_connector(
+    p: &Painter,
+    geo: &Geo,
+    sh: &Sheet,
+    sp: &gridcraft_engine::model::Shape,
+    r: Rect,
+    fill: Color32,
+    line: Color32,
+    line_width: Option<f32>,
+    outline: Stroke,
+) {
+    use gridcraft_engine::model::preset;
+    let z = geo.z;
+    if let Some(c) = &sp.format.connector {
+        if sp.format.no_line {
+            return;
+        }
+        let (s, e) = sh.connector_endpoints(sp).unwrap_or_else(|| c.free_endpoints((0.0, 0.0, 0.0, 0.0)));
+        let to_screen = |q: (f32, f32)| {
+            // Sheet points to screen: r is the anchor box on screen.
+            let (bx, by, _, _) = sh.anchor_box(&sp.anchor);
+            pos2(r.left() + (q.0 - bx) * z, r.top() + (q.1 - by) * z)
+        };
+        let sd = c.start.map_or((0.0, 0.0), |g| preset::site_dir(g.idx));
+        let ed = c.end.map_or((0.0, 0.0), |g| preset::site_dir(g.idx));
+        let route = preset::connector_route(c.kind, s, e, sd, ed, c.bend);
+        let pts: Vec<Pos2> = route.iter().map(|&q| to_screen(q)).collect();
+        let w = line_width.unwrap_or(2.0 * z);
+        let dash = preset::dash_pattern(&sp.format.dash);
+        for seg in pts.windows(2) {
+            match dash {
+                None => {
+                    p.line_segment([seg[0], seg[1]], Stroke::new(w, line));
+                }
+                Some((on, off)) => {
+                    let d = seg[1] - seg[0];
+                    let len = d.length().max(0.001);
+                    let dir = d / len;
+                    let mut t = 0.0;
+                    while t < len {
+                        let t2 = (t + on * z).min(len);
+                        p.line_segment([seg[0] + dir * t, seg[0] + dir * t2], Stroke::new(w, line));
+                        t += (on + off) * z;
+                    }
+                }
+            }
+        }
+        for (head, tip, from) in
+            [(c.head_end, e, route.get(route.len().saturating_sub(2)).copied().unwrap_or(s)), (c.head_start, s, route.get(1).copied().unwrap_or(e))]
+        {
+            let d = (tip.0 - from.0, tip.1 - from.1);
+            let l = (d.0 * d.0 + d.1 * d.1).sqrt().max(0.001);
+            let poly = preset::arrowhead_poly(head, tip, (d.0 / l, d.1 / l), 12.0);
+            if poly.len() >= 3 {
+                let pts: Vec<Pos2> = poly.iter().map(|&q| to_screen(q)).collect();
+                let (pts2, tris) = preset::triangulate_subpaths(&[poly]);
+                let _ = pts2;
+                let mut mesh = egui::Mesh::default();
+                for &q in &pts {
+                    mesh.colored_vertex(q, line);
+                }
+                for t in tris {
+                    mesh.add_triangle(t[0] as u32, t[1] as u32, t[2] as u32);
+                }
+                p.add(egui::Shape::mesh(mesh));
+            }
+        }
+        return;
+    }
+    match preset::preset_subpaths(&sp.format.preset, &sp.format.adj) {
+        Some(subs) => {
+            let to_screen = |q: (f32, f32)| pos2(r.left() + q.0 * r.width(), r.top() + q.1 * r.height());
+            let (pts, tris) = preset::triangulate_subpaths(&subs);
+            if fill != Color32::TRANSPARENT {
+                let mut mesh = egui::Mesh::default();
+                for &q in &pts {
+                    mesh.colored_vertex(to_screen(q), fill);
+                }
+                for t in tris {
+                    mesh.add_triangle(t[0] as u32, t[1] as u32, t[2] as u32);
+                }
+                p.add(egui::Shape::mesh(mesh));
+            }
+            if line != Color32::TRANSPARENT {
+                let dash = preset::dash_pattern(&sp.format.dash);
+                for sub in &subs {
+                    let pts: Vec<Pos2> = sub.iter().map(|&q| to_screen(q)).collect();
+                    match dash {
+                        None => {
+                            p.add(PathShape::closed_line(pts, PathStroke::new(outline.width, line)));
+                        }
+                        Some((on, off)) => {
+                            let n = pts.len();
+                            for i in 0..n {
+                                let (a, b) = (pts[i], pts[(i + 1) % n]);
+                                let d = b - a;
+                                let len = d.length().max(0.001);
+                                let dir = d / len;
+                                let mut t = 0.0;
+                                while t < len {
+                                    let t2 = (t + on * z).min(len);
+                                    p.line_segment([a + dir * t, a + dir * t2], outline);
+                                    t += (on + off) * z;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None => {
+            // Unknown preset from a file: bounding-box placeholder.
+            p.rect_filled(r, 0.0, fill);
+            p.rect_stroke(r, 0.0, outline, StrokeKind::Inside);
+        }
+    }
+}
+
+/// Sheet points to logical screen position.
+pub(crate) fn sheet_to_screen(geo: &Geo, sh: &Sheet, q: (f32, f32)) -> Pos2 {
+    let col = sh.col_at(f64::from(q.0.max(0.0)));
+    let row = sh.row_at(f64::from(q.1.max(0.0)));
+    pos2(geo.x(sh, col) + (q.0 - sh.col_left(col) as f32) * geo.z, geo.y(sh, row) + (q.1 - sh.row_top(row) as f32) * geo.z)
+}
+/// Logical screen position to sheet points.
+pub(crate) fn screen_to_sheet(geo: &Geo, sh: &Sheet, p: Pos2) -> (f32, f32) {
+    let c = geo.cell_at(sh, p);
+    (sh.col_left(c.col) as f32 + (p.x - geo.x(sh, c.col)) / geo.z, sh.row_top(c.row) as f32 + (p.y - geo.y(sh, c.row)) / geo.z)
+}
+/// The connection site nearest sheet point `q` within `reach` screen px.
+pub(crate) fn snap_site(geo: &Geo, sh: &Sheet, q: (f32, f32), reach: f32) -> Option<gridcraft_engine::model::Glue> {
+    let mut best: Option<(f32, gridcraft_engine::model::Glue)> = None;
+    for sp in sh.shapes.iter().filter(|s| !s.is_connector() && s.kind != ShapeKind::Ink && s.kind != ShapeKind::Icon) {
+        for idx in 0..8u8 {
+            if let Some(site) = sh.site_pos(sp.id, idx) {
+                let d = ((site.0 - q.0).powi(2) + (site.1 - q.1).powi(2)).sqrt() * geo.z;
+                if d <= reach && best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, gridcraft_engine::model::Glue { id: sp.id, idx }));
+                }
+            }
+        }
+    }
+    best.map(|(_, g)| g)
+}
+
+/// Connector snap points and selected-connector endpoint/bend handles.
+fn paint_connector_handles(app: &SheetApp, p: &Painter, geo: &Geo, sh: &Sheet) {
+    // Connector snap points: while drawing a connector, dragging an endpoint,
+    // or with a connector selected, shapes near the pointer show their sites;
+    // a selected connector shows endpoint (and elbow bend) handles.
+    let conn_selected = app.selected_objects.iter().any(|o| sh.shapes.iter().any(|s| s.id == o.id && s.is_connector()));
+    if app.grid.connector_tool.is_some()
+        || conn_selected
+        || matches!(app.grid.drag, crate::grid::Drag::ConnectorEnd { .. } | crate::grid::Drag::ConnectorBend { .. })
+    {
+        let hover = p.ctx().input(|i| i.pointer.hover_pos()).map(|h| geo.mirror_pos(h));
+        let accent = Tokens::get(p.ctx()).accent;
+        for sp in sh.shapes.iter().filter(|s| !s.is_connector() && s.kind != ShapeKind::Ink && s.kind != ShapeKind::Icon) {
+            let r = anchor_rect(geo, sh, &sp.anchor);
+            if hover.is_some_and(|h| !r.expand(28.0).contains(h)) {
+                continue;
+            }
+            for idx in 0..8u8 {
+                if let Some(site) = sh.site_pos(sp.id, idx) {
+                    let c = sheet_to_screen(geo, sh, site);
+                    p.circle_filled(c, 4.0, Color32::WHITE);
+                    p.circle_stroke(c, 4.0, Stroke::new(1.5, accent));
+                }
+            }
+        }
+        for o in &app.selected_objects {
+            if let Some(sp) = sh.shapes.iter().find(|s| s.id == o.id && s.is_connector())
+                && let Some(c) = &sp.format.connector
+                && let Some((a, b)) = sh.connector_endpoints(sp)
+            {
+                for q in [a, b] {
+                    let cpos = sheet_to_screen(geo, sh, q);
+                    p.circle_filled(cpos, 5.0, accent);
+                    p.circle_stroke(cpos, 5.0, Stroke::new(1.5, Color32::WHITE));
+                }
+                if c.kind == gridcraft_engine::model::ConnectorKind::Elbow {
+                    let sd = c.start.map_or((0.0, 0.0), |g| gridcraft_engine::model::preset::site_dir(g.idx));
+                    let ed = c.end.map_or((0.0, 0.0), |g| gridcraft_engine::model::preset::site_dir(g.idx));
+                    let route = gridcraft_engine::model::preset::connector_route(c.kind, a, b, sd, ed, c.bend);
+                    if route.len() >= 4 {
+                        let m = route[route.len() / 2 - 1];
+                        let n = route[route.len() / 2];
+                        let mid = sheet_to_screen(geo, sh, ((m.0 + n.0) / 2.0, (m.1 + n.1) / 2.0));
+                        p.rect_filled(Rect::from_center_size(mid, vec2(9.0, 9.0)), 2.0, Color32::WHITE);
+                        p.rect_stroke(Rect::from_center_size(mid, vec2(9.0, 9.0)), 2.0, Stroke::new(1.5, accent), StrokeKind::Inside);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Workbook>, si: usize, sh: &Sheet) -> Vec<PaintedObject> {
     let mut painted = Vec::new();
     if objects_hidden(wb) {
@@ -364,59 +579,64 @@ pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Wor
             sp.format.stroke_width_pt().map(|width| width as f32 * (4.0 / 3.0) * geo.z)
         };
         let outline = Stroke::new(line_width.unwrap_or(1.0), line);
-        match sp.kind {
-            // WordArt is only its text (no fill or outline of its own).
-            ShapeKind::WordArt => {}
-            ShapeKind::Rectangle | ShapeKind::TextBox => {
-                p.rect_filled(r, 0.0, fill);
-                p.rect_stroke(r, 0.0, outline, StrokeKind::Inside);
-            }
-            ShapeKind::RoundedRectangle => {
-                p.rect_filled(r, 10.0 * geo.z, fill);
-                p.rect_stroke(r, 10.0 * geo.z, outline, StrokeKind::Inside);
-            }
-            ShapeKind::Ellipse => {
-                let pts: Vec<Pos2> = (0..64)
-                    .map(|i| {
-                        let a = i as f32 / 64.0 * std::f32::consts::TAU;
-                        pos2(r.center().x + r.width() / 2.0 * a.cos(), r.center().y + r.height() / 2.0 * a.sin())
-                    })
-                    .collect();
-                p.add(PathShape::convex_polygon(pts, fill, outline));
-            }
-            ShapeKind::Triangle => {
-                p.add(PathShape::convex_polygon(vec![pos2(r.center().x, r.top()), r.right_bottom(), r.left_bottom()], fill, outline));
-            }
-            ShapeKind::Ink => {
-                let pt = gridcraft_engine::cmd::draw::ink_width(sp);
-                let w = pt * geo.z;
-                let pts: Vec<Pos2> =
-                    gridcraft_engine::cmd::draw::ink_points(sp).iter().map(|q| pos2(r.left() + q[0] * geo.z, r.top() + q[1] * geo.z)).collect();
-                if pts.len() >= 2 {
-                    let col = ink_color(line, pt);
-                    p.add(PathShape::line(pts, PathStroke::new(w, col)));
+        if sp.format.connector.is_some() || !sp.format.preset.is_empty() {
+            paint_preset_or_connector(p, geo, sh, sp, r, fill, line, line_width, outline);
+        } else {
+            match sp.kind {
+                // WordArt is only its text (no fill or outline of its own).
+                ShapeKind::WordArt => {}
+                ShapeKind::Rectangle | ShapeKind::TextBox => {
+                    p.rect_filled(r, 0.0, fill);
+                    p.rect_stroke(r, 0.0, outline, StrokeKind::Inside);
                 }
-                label = false;
-            }
-            ShapeKind::Icon => {
-                if let Some(icon) = crate::icons::from_name(&sp.text) {
-                    let t = Tokens::get(p.ctx());
-                    crate::icons::paint_on_sheet(p, r, icon, if fill == Color32::TRANSPARENT { t.cell_text } else { fill });
+                ShapeKind::RoundedRectangle => {
+                    p.rect_filled(r, 10.0 * geo.z, fill);
+                    p.rect_stroke(r, 10.0 * geo.z, outline, StrokeKind::Inside);
                 }
-                label = false;
-            }
-            ShapeKind::Equation => {
-                crate::equation::paint_shape(p, r, sp, wb, geo.z);
-                label = false;
-            }
-            ShapeKind::Line | ShapeKind::Arrow => {
-                p.line_segment([r.left_top(), r.right_bottom()], Stroke::new(line_width.unwrap_or(2.0), line));
-                if sp.kind == ShapeKind::Arrow {
-                    let d = (r.right_bottom() - r.left_top()).normalized();
-                    let n = vec2(-d.y, d.x);
-                    let tip = r.right_bottom();
-                    p.add(PathShape::convex_polygon(vec![tip, tip - d * 10.0 + n * 5.0, tip - d * 10.0 - n * 5.0], line, Stroke::NONE));
+                ShapeKind::Ellipse => {
+                    let pts: Vec<Pos2> = (0..64)
+                        .map(|i| {
+                            let a = i as f32 / 64.0 * std::f32::consts::TAU;
+                            pos2(r.center().x + r.width() / 2.0 * a.cos(), r.center().y + r.height() / 2.0 * a.sin())
+                        })
+                        .collect();
+                    p.add(PathShape::convex_polygon(pts, fill, outline));
                 }
+                ShapeKind::Triangle => {
+                    p.add(PathShape::convex_polygon(vec![pos2(r.center().x, r.top()), r.right_bottom(), r.left_bottom()], fill, outline));
+                }
+                ShapeKind::Ink => {
+                    let pt = gridcraft_engine::cmd::draw::ink_width(sp);
+                    let w = pt * geo.z;
+                    let pts: Vec<Pos2> =
+                        gridcraft_engine::cmd::draw::ink_points(sp).iter().map(|q| pos2(r.left() + q[0] * geo.z, r.top() + q[1] * geo.z)).collect();
+                    if pts.len() >= 2 {
+                        let col = ink_color(line, pt);
+                        p.add(PathShape::line(pts, PathStroke::new(w, col)));
+                    }
+                    label = false;
+                }
+                ShapeKind::Icon => {
+                    if let Some(icon) = crate::icons::from_name(&sp.text) {
+                        let t = Tokens::get(p.ctx());
+                        crate::icons::paint_on_sheet(p, r, icon, if fill == Color32::TRANSPARENT { t.cell_text } else { fill });
+                    }
+                    label = false;
+                }
+                ShapeKind::Equation => {
+                    crate::equation::paint_shape(p, r, sp, wb, geo.z);
+                    label = false;
+                }
+                ShapeKind::Line | ShapeKind::Arrow => {
+                    p.line_segment([r.left_top(), r.right_bottom()], Stroke::new(line_width.unwrap_or(2.0), line));
+                    if sp.kind == ShapeKind::Arrow {
+                        let d = (r.right_bottom() - r.left_top()).normalized();
+                        let n = vec2(-d.y, d.x);
+                        let tip = r.right_bottom();
+                        p.add(PathShape::convex_polygon(vec![tip, tip - d * 10.0 + n * 5.0, tip - d * 10.0 - n * 5.0], line, Stroke::NONE));
+                    }
+                }
+                ShapeKind::Connector => {}
             }
         }
         if label && !sp.text.is_empty() && !app.editing_text_box(sp.id) {
@@ -482,6 +702,7 @@ pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Wor
         crate::frame::paint(p, r, deg, single && rotates, resizes);
         done(start, r);
     }
+    paint_connector_handles(app, p, geo, sh);
     painted
 }
 
@@ -750,7 +971,35 @@ pub fn hit(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(ObjRef, Re
     }
     for s in sh.shapes.iter().rev() {
         let r = anchor_rect(geo, sh, &s.anchor);
-        if r.expand(3.0).contains(crate::frame::turn(p, r.center(), -s.rotation)) {
+        let q = crate::frame::turn(p, r.center(), -s.rotation);
+        let hit = if let Some(c) = &s.format.connector {
+            // Near the routed line (within 6 px), not just the box.
+            let (a, b) = sh.connector_endpoints(s).unwrap_or(((0.0, 0.0), (0.0, 0.0)));
+            let sd = c.start.map_or((0.0, 0.0), |g| gridcraft_engine::model::preset::site_dir(g.idx));
+            let ed = c.end.map_or((0.0, 0.0), |g| gridcraft_engine::model::preset::site_dir(g.idx));
+            let route = gridcraft_engine::model::preset::connector_route(c.kind, a, b, sd, ed, c.bend);
+            let (bx, by, _, _) = sh.anchor_box(&s.anchor);
+            let sp = pos2(bx + (q.x - r.left()) / geo.z.max(0.01), by + (q.y - r.top()) / geo.z.max(0.01));
+            route.windows(2).any(|seg| {
+                let (u, v) = (seg[0], seg[1]);
+                let d = (v.0 - u.0, v.1 - u.1);
+                let l2 = d.0 * d.0 + d.1 * d.1;
+                let t = if l2 == 0.0 { 0.0 } else { (((sp.x - u.0) * d.0 + (sp.y - u.1) * d.1) / l2).clamp(0.0, 1.0) };
+                let (dx, dy) = (sp.x - (u.0 + d.0 * t), sp.y - (u.1 + d.1 * t));
+                (dx * dx + dy * dy).sqrt() * geo.z <= 6.0
+            })
+        } else if !s.format.preset.is_empty() {
+            match gridcraft_engine::model::preset::preset_subpaths(&s.format.preset, &s.format.adj) {
+                Some(subs) if r.width() > 0.0 && r.height() > 0.0 => {
+                    let u = ((q.x - r.left()) / r.width(), (q.y - r.top()) / r.height());
+                    gridcraft_engine::model::preset::subpaths_contain(&subs, u) || r.expand(3.0).contains(q) && !s.text.is_empty()
+                }
+                _ => r.expand(3.0).contains(q),
+            }
+        } else {
+            r.expand(3.0).contains(q)
+        };
+        if hit {
             let kind = if s.kind == ShapeKind::Equation { ObjKind::Equation } else { ObjKind::Shape };
             return Some((ObjRef::new(kind, s.id), r));
         }
