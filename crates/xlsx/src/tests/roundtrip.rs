@@ -425,7 +425,13 @@ fn sample() -> Workbook {
         fill: Color::Rgb(0x4472C4),
         line: Color::Rgb(0x000000),
         text: "Hi\nthere".into(),
-        format: ShapeFormat { name: "My Ellipse".into(), line_width_pt: Some(0.75), ..Default::default() },
+        format: ShapeFormat {
+            name: "My Ellipse".into(),
+            line_width_pt: Some(0.75),
+            align: Some(ShapeTextAlign::Center),
+            anchor: Some(ShapeTextAnchor::Middle),
+            ..Default::default()
+        },
         rotation: 30.0,
     });
     s.shapes.push(Shape {
@@ -2926,4 +2932,48 @@ fn issue_778_full_workbook_import_save_reopen_roundtrip() {
     assert!(out_ext_rels.contains("file:///C:/never/opened/Book2.xlsx") && out_ext_rels.contains("TargetMode=\"External\""), "{out_ext_rels}");
     let out_chart = read_part("xl/charts/chart1.xml");
     assert!(out_chart.contains("<c:numCache>") && out_chart.contains("<c:v>42.5</c:v>"), "{out_chart}");
+}
+
+#[test]
+fn shape_text_txbody_roundtrip_for_every_shape_kind() {
+    // Text inside shapes: every autoshape, line and arrow writes a DrawingML txBody and
+    // reads it back, with the centred/middle default written out (DrawingML's own
+    // defaults are left/top, so Excel would otherwise move the text).
+    let mut wb = Workbook::new();
+    let kinds = [ShapeKind::Rectangle, ShapeKind::RoundedRectangle, ShapeKind::Ellipse, ShapeKind::Triangle, ShapeKind::Line, ShapeKind::Arrow];
+    {
+        let s = Arc::make_mut(&mut wb.sheets[0]);
+        for (i, kind) in kinds.into_iter().enumerate() {
+            s.shapes.push(Shape {
+                id: i as u32 + 1,
+                kind,
+                anchor: Anchor { cell: at("B2"), dx: 0.0, dy: i as f32 * 60.0, width: 144.0, height: 48.0, ..Default::default() },
+                fill: Color::Rgb(0x4472C4),
+                line: Color::Rgb(0x000000),
+                text: format!("text {i}\nsecond & <line>"),
+                format: ShapeFormat { bold: i == 0, font_size: Some(14.0), ..Default::default() },
+                rotation: 0.0,
+                math: Default::default(),
+            });
+        }
+    }
+    let bytes = write_xlsx(&wb).unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.clone())).unwrap();
+    let mut drawing = String::new();
+    zip.by_name("xl/drawings/drawing1.xml").unwrap().read_to_string(&mut drawing).unwrap();
+    assert_eq!(drawing.matches("<xdr:txBody>").count(), kinds.len(), "{drawing}");
+    assert!(drawing.contains("anchor=\"ctr\""), "the middle default is written: {drawing}");
+    assert!(drawing.contains("algn=\"ctr\""), "the centred default is written: {drawing}");
+    assert!(drawing.contains("<a:t>second &amp; &lt;line&gt;</a:t>"), "{drawing}");
+    let (reopened, _) = read_xlsx(&bytes).unwrap();
+    let shapes = &reopened.sheets[0].shapes;
+    assert_eq!(shapes.len(), kinds.len());
+    for (i, (shape, kind)) in shapes.iter().zip(kinds).enumerate() {
+        assert_eq!(shape.kind, kind, "shape {i} keeps its kind");
+        assert_eq!(shape.text, format!("text {i}\nsecond & <line>"), "shape {i} keeps its text");
+        assert_eq!(shape.format.align, Some(ShapeTextAlign::Center), "shape {i}");
+        assert_eq!(shape.format.anchor, Some(ShapeTextAnchor::Middle), "shape {i}");
+    }
+    assert!(shapes[0].format.bold);
+    assert_eq!(shapes[0].format.font_size, Some(14.0));
 }

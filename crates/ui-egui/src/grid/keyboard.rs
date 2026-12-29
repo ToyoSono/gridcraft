@@ -77,7 +77,7 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
     for ev in events {
         // IME events are handled outside the match to keep this loop's complexity down. Any
         // non-commit IME event (preedit, delete-surrounding) falls through to `_ => {}` below.
-        if handle_ime_commit(app, &ev, shortcut_pressed, shortcut_ran) {
+        if handle_ime_commit(app, sh, &ev, shortcut_pressed, shortcut_ran) {
             return;
         }
         match ev {
@@ -95,14 +95,10 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
             // insert text at, so a middle click on a cell is deliberately not a paste.
             egui::Event::MiddleClickPaste { .. } => {}
             egui::Event::Text(_) if shortcut_pressed || shortcut_ran => {}
-            // A space on a checkbox cell toggles it (the `Key::Space` arm below). The same key
-            // press also arrives as text, and typing text starts editing the cell -- so the cell
-            // toggled *and* opened an editor holding a space, which Enter then committed over the
-            // checkbox (#1951).
-            egui::Event::Text(text) if text == " " && is_checkbox(sh, app) => {}
             egui::Event::Text(text) if text.chars().all(|c| !c.is_control()) && !text.is_empty() => {
-                seed_editor(app, text);
-                return;
+                if seed_typed(app, sh, text) {
+                    return;
+                }
             }
             egui::Event::Key { key, physical_key, pressed: true, modifiers: m, .. } => {
                 use egui::Key;
@@ -157,7 +153,7 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
                         }
                     }
                     Key::Tab => app.move_after_enter(0, if shift { -1 } else { 1 }),
-                    Key::F2 => app.begin_edit(None, false),
+                    Key::F2 => begin_f2_edit(app, sh),
                     // With an object selected, Delete and Backspace delete it, not the cells.
                     Key::Delete if app.delete_selected_objects() => {}
                     Key::Delete => app.run_or_alert("edit.clearContents", json!({})),
@@ -194,6 +190,34 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
     }
 }
 
+/// F2: edits the selected shape's text when one is selected, else the cell.
+fn begin_f2_edit(app: &mut SheetApp, sh: &Sheet) {
+    match app.shape_text_target(sh) {
+        Some(id) => {
+            app.begin_shape_text_edit(id, None);
+        }
+        None => app.begin_edit(None, false),
+    }
+}
+
+/// Typed text with no editor open: with a shape selected it edits the shape's text,
+/// seeded with what was typed, as in Excel (the shape, not the cell under it, has the
+/// keyboard); else it seeds the in-cell editor. A space on a checkbox cell toggles it
+/// (the `Key::Space` arm) and must not also seed an editor holding a space, which Enter
+/// would commit over the checkbox (#1951). False only for that space, so the key press
+/// itself is still handled.
+fn seed_typed(app: &mut SheetApp, sh: &Sheet, text: String) -> bool {
+    if let Some(id) = app.shape_text_target(sh) {
+        app.begin_shape_text_edit(id, Some(text));
+        return true;
+    }
+    if text == " " && is_checkbox(sh, app) {
+        return false;
+    }
+    seed_editor(app, text);
+    true
+}
+
 /// Open the in-cell editor with typed or committed text and put the caret after it.
 fn seed_editor(app: &mut SheetApp, text: String) {
     app.begin_edit(Some(text), false);
@@ -208,12 +232,17 @@ fn seed_editor(app: &mut SheetApp, text: String) {
 /// spelling and must not seed the editor. `Event::Ime` and `Event::Text` are mutually
 /// exclusive for one keystroke, so accepting a commit cannot double-insert a character.
 /// Returns whether the caller should stop handling this frame's events.
-fn handle_ime_commit(app: &mut SheetApp, ev: &egui::Event, shortcut_pressed: bool, shortcut_ran: bool) -> bool {
+fn handle_ime_commit(app: &mut SheetApp, sh: &Sheet, ev: &egui::Event, shortcut_pressed: bool, shortcut_ran: bool) -> bool {
     let egui::Event::Ime(egui::ImeEvent::Commit(text)) = ev else { return false };
     if shortcut_pressed || shortcut_ran || text.is_empty() {
         return false;
     }
-    seed_editor(app, text.clone());
+    // A composition finished with a shape selected seeds its text, as typed text does.
+    if let Some(id) = app.shape_text_target(sh) {
+        app.begin_shape_text_edit(id, Some(text.clone()));
+    } else {
+        seed_editor(app, text.clone());
+    }
     true
 }
 
@@ -233,22 +262,33 @@ fn request_grid_ime(app: &SheetApp, ctx: &egui::Context, resp: &egui::Response, 
         return;
     }
     let Some(d) = app.session.active() else { return };
+    // With a shape selected the composition seeds its text, so the candidate window belongs
+    // at the shape; a protected sheet refuses the edit, so publish nothing there.
+    let shape_rect = app
+        .shape_text_target(sh)
+        .filter(|_| !sh.is_protected())
+        .and_then(|id| sh.shapes.iter().find(|s| s.id == id))
+        .map(|s| geo.mirror_rect(crate::chartview::anchor_rect(geo, sh, &s.anchor)));
+    if app.shape_text_target(sh).is_some() && shape_rect.is_none() {
+        return;
+    }
     let active = d.selection.active;
     let merged = sh.merge_at(active);
     // `begin_edit` refuses a locked cell on a protected sheet. Publishing an IME request for
     // one would let the user compose text that is then discarded, so skip it up front, using
     // the same merged-cell anchor and protection check as `SheetApp::begin_edit`.
     let anchor = merged.map(|m| m.start).unwrap_or(active);
-    if app.session.locked_cell_message(d.wb.active_sheet(), anchor).is_some() {
+    if shape_rect.is_none() && app.session.locked_cell_message(d.wb.active_sheet(), anchor).is_some() {
         return;
     }
     // `cell_rect`/`range_rect` are logical coordinates, but `IMEOutput` needs screen ones.
     // On a right-to-left sheet the grid is mirrored, so publishing the logical rect puts the
     // candidate window on the opposite side. After mirroring, `rect.min` is the screen-side
     // start of the cell in both layouts, which is where the caret belongs.
-    let rect = match merged {
-        Some(m) => geo.mirror_rect(geo.range_rect(sh, m)),
-        None => geo.mirror_rect(geo.cell_rect(sh, active)),
+    let rect = match (shape_rect, merged) {
+        (Some(r), _) => r,
+        (None, Some(m)) => geo.mirror_rect(geo.range_rect(sh, m)),
+        (None, None) => geo.mirror_rect(geo.cell_rect(sh, active)),
     };
     let cursor_rect = egui::Rect::from_min_size(rect.min, egui::vec2(1.0, rect.height()));
     // egui 0.37 identifies an IME context by (owner, generation). The generation must change

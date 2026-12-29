@@ -1092,6 +1092,25 @@ pub enum ShapeKind {
     Equation,
 }
 
+impl ShapeKind {
+    /// Whether `Shape::text` is editable text drawn inside the shape (DrawingML `txBody`):
+    /// every autoshape, line, arrow, text box and WordArt. An icon's text is its icon name,
+    /// ink's its points and an equation's its LaTeX source, so those hold no editable text.
+    pub fn holds_text(self) -> bool {
+        matches!(
+            self,
+            ShapeKind::Rectangle
+                | ShapeKind::RoundedRectangle
+                | ShapeKind::Ellipse
+                | ShapeKind::Triangle
+                | ShapeKind::Line
+                | ShapeKind::Arrow
+                | ShapeKind::TextBox
+                | ShapeKind::WordArt
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Shape {
     pub id: u32,

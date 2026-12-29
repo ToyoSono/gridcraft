@@ -160,7 +160,7 @@ pub fn specs() -> Vec<CommandSpec> {
             s,
             &with(p, "kind", json!("textBox"))
         )),
-        cmd!("shape.setText", "Edit Text Box", [], None, "{id: textBox id, text: string}", has_doc, shape_set_text),
+        cmd!("shape.setText", "Edit Text", [], None, "{id: shape id, text: string}", has_doc, shape_set_text),
         cmd!(
             "object.delete",
             "Delete Object",
