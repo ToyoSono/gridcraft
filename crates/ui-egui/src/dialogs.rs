@@ -388,6 +388,63 @@ impl Dialog {
         dialog
     }
 
+    /// The Curve Fit form (`data.curveFit`).
+    fn curve_fit(app: &SheetApp, params: &Json) -> Dialog {
+        use Field::{Check, Text};
+        // A two-column selection prefills x and y; the Format Chart pane passes the
+        // chart to overlay the fitted curve on.
+        let (mut x_range, mut y_range) = (String::new(), String::new());
+        if let Some(d) = app.session.active() {
+            let r = d.selection.current();
+            if r.width() == 2 && r.height() > 1 {
+                let col = |c: u32| {
+                    format!(
+                        "{}{}:{}{}",
+                        gridcraft_engine::core::col_to_letters(c),
+                        r.start.row + 1,
+                        gridcraft_engine::core::col_to_letters(c),
+                        r.end.row + 1
+                    )
+                };
+                x_range = col(r.start.col);
+                y_range = col(r.end.col);
+            }
+        }
+        let mut values = json!({
+            "formula": "a*EXP(-b*x)+c",
+            "parameters": "a=1, b=0.1, c=0",
+            "xRange": x_range,
+            "yRange": y_range,
+            "weightsRange": "",
+            "at": "",
+            "chart": "",
+            "residuals": false,
+            "overlay": false,
+        });
+        if let (Some(v), Some(m)) = (values.as_object_mut(), params.as_object()) {
+            for (k, x) in m {
+                v.insert(k.clone(), if k == "chart" { json!(x.as_u64().map_or_else(|| x.to_string(), |n| n.to_string())) } else { x.clone() });
+            }
+        }
+        Dialog::form(
+            "curveFit",
+            "Curve Fit",
+            "data.curveFit",
+            vec![
+                Text { key: "formula", label: "Formula y = f(x) (e.g. a*EXP(-b*x)+c; Excel precedence, so -((x-mu)^2)):" },
+                Text { key: "parameters", label: "Parameters (name=initial [min, max], …; initial may be a cell):" },
+                Text { key: "xRange", label: "X range:" },
+                Text { key: "yRange", label: "Y range:" },
+                Text { key: "weightsRange", label: "Weights range (blank: unweighted):" },
+                Text { key: "at", label: "Write results at (blank: right of the Y range):" },
+                Check { key: "residuals", label: "Write residuals under the results" },
+                Check { key: "overlay", label: "Overlay fitted curve on a scatter chart" },
+                Text { key: "chart", label: "Chart id for the overlay (blank: last chart):" },
+            ],
+            values,
+        )
+    }
+
     pub fn open(app: &mut SheetApp, name: &str, params: Json) -> Option<Dialog> {
         let sel = app.session.active().map(|d| d.selection.current().a1()).unwrap_or_default();
         let active = app.session.active().map(|d| d.selection.active.a1()).unwrap_or_default();
@@ -842,6 +899,7 @@ impl Dialog {
                 }
                 d
             }
+            "curveFit" => Dialog::curve_fit(app, &params),
             "solverResults" => Dialog::custom("solverResults", "Solver Results", params.clone()),
             "subtotal" => Dialog::form(
                 "subtotal",

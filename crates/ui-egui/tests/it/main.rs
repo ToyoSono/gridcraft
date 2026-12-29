@@ -31,6 +31,7 @@ mod context_menu_stays_open;
 mod contextual_ribbon_tab;
 mod control_scroll;
 mod control_timeout;
+mod curve_fit;
 mod dialog_button_row;
 mod dialog_confirm;
 mod dialog_focus;

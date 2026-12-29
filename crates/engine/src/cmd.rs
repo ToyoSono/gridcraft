@@ -9,6 +9,7 @@ pub mod edit;
 pub mod equation;
 pub mod extra;
 pub mod file;
+pub mod fit;
 pub mod forecast;
 pub mod format;
 pub mod formulas;
@@ -191,6 +192,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(slicer::specs());
         v.extend(whatif::specs());
         v.extend(forecast::specs());
+        v.extend(fit::specs());
         v.extend(analysis::specs());
         v.extend(print::specs());
         v.extend(quick_analysis::specs());
