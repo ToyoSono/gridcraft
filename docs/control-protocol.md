@@ -116,7 +116,11 @@ of `object.delete`, `object.move`, `object.setAnchorMode` and the `arrange.*` co
 `{objects: [{kind, id}...]}` to act on several objects at once; the ones that change the
 workbook (`object.duplicate`, `object.delete`, `object.move`, and `object.copy` with
 `cut: true`) do so as one undo step, while a plain `object.copy` only fills the clipboard.
-`object.paste` pastes what `object.copy` copied; a cut pastes once. Inside a workbook
+`object.paste` pastes what `object.copy` copied; a cut pastes once.
+`object.copyExternal` renders the object clipboard for the system clipboard
+(SVG and PNG graphics, and HTML carrying the objects for another GridCraft
+instance), and `object.pasteExternal` pastes such a payload back, validated
+and untrusted; neither runs inside a macro or as a button's command. Inside a workbook
 macro, and as a command button's command, `object.paste` pastes only objects copied
 from that workbook, never whatever another workbook last copied, and a copy or
 clear made inside one cannot discard another workbook's pending or suspended

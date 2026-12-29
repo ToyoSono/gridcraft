@@ -756,6 +756,101 @@ pub(super) fn paste_objects(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(json!({"objects": made}))
 }
 
+/// `object.copyExternal`: the object clipboard rendered for the system
+/// clipboard — an SVG graphic, a PNG rendering, and HTML carrying the
+/// objects themselves (for another GridCraft instance) plus the graphic.
+/// The host shell publishes the flavours; `text` is the object names, the
+/// graphic's alt text and the plain-text flavour the host writes beside
+/// them. Replies `{svg, pngBase64, html, token, width, height, payload}`;
+/// `payload` is false when the objects were too large to embed and only
+/// the graphic travels. A query: it changes nothing.
+pub(super) fn copy_external_objects(s: &mut Session, p: &Json) -> Result<Json> {
+    if s.authored_doc.is_some() {
+        return Err(bad("object.copyExternal", "a macro or button can't publish the copied objects to the system clipboard"));
+    }
+    let Some(clip) = s.object_clipboard.clone() else {
+        return Err(bad("object.copyExternal", "nothing is copied"));
+    };
+    // Chart data and relative positions resolve against the source
+    // workbook and sheet. The sheet is the active one when the copy came
+    // from the active workbook (the usual copy-then-publish path); a copy
+    // still present in its source workbook names its sheet by holding the
+    // objects. A cut published later, from another workbook, falls back to
+    // the source's active sheet.
+    let (wb, sheet) = match s.documents().iter().find(|d| d.uid == clip.source_doc) {
+        Some(source) => {
+            let wb = source.wb.clone();
+            let sheet = if clip.source_doc == s.doc()?.uid {
+                wb.active_sheet()
+            } else {
+                let first = crate::clip_originals(&clip).into_iter().next();
+                first.and_then(|o| wb.sheets.iter().position(|sh| sh.has_object(o))).unwrap_or_else(|| wb.active_sheet())
+            };
+            (wb, sheet)
+        }
+        None => (s.doc()?.wb.clone(), s.doc()?.wb.active_sheet()),
+    };
+    // A token naming this copy across instances: time, process and the
+    // copy's own identity, hashed. It only tells copies apart.
+    // `elapsed` on the epoch reads the wall clock without the wasm-trapping
+    // `SystemTime::now` (see `wall_clock` in cmd.rs); on wasm the process
+    // and copy identity still tell copies apart within the page.
+    let nanos = if cfg!(target_arch = "wasm32") { 0 } else { std::time::SystemTime::UNIX_EPOCH.elapsed().map(|d| d.as_nanos()).unwrap_or(0) };
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ clip.copy_id() ^ (u64::from(std::process::id()) << 32);
+    for byte in nanos.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let token = format!("{hash:016x}-{}", clip.copy_id());
+    let text = str_param(p, "text").unwrap_or("");
+    let rendered = crate::object_external::render_external(&wb, sheet, &clip, text, &token);
+    Ok(json!({
+        "svg": rendered.svg,
+        "pngBase64": crate::io::base64_encode(&rendered.png),
+        "html": rendered.html,
+        "token": token,
+        "width": rendered.width,
+        "height": rendered.height,
+        "payload": rendered.payload,
+    }))
+}
+
+/// `object.pasteExternal`: pastes the objects another GridCraft instance
+/// put on the system clipboard, from the HTML flavour's embedded payload.
+/// The payload is untrusted: it is validated and size-capped, the buttons'
+/// macros install renamed on conflict as in a cross-workbook paste, and
+/// the destination is left untrusted so a pasted button asks before it
+/// runs. The pasted set becomes the object clipboard (a copy, never a
+/// cut: a system clipboard cannot be spent), so Paste again pastes it
+/// again, one step further. Replies `{objects: [{kind, id}, …]}`.
+pub(super) fn paste_external_objects(s: &mut Session, p: &Json) -> Result<Json> {
+    if s.authored_doc.is_some() {
+        return Err(bad("object.pasteExternal", "a macro or button can't paste objects from the system clipboard"));
+    }
+    let html = str_param(p, "clipboardHtml").ok_or_else(|| bad("object.pasteExternal", "missing `clipboardHtml`"))?;
+    let payload = crate::object_external::parse_payload(html).map_err(|e| bad("object.pasteExternal", e))?;
+    s.check_authored_clipboard_replace("object.pasteExternal")?;
+    let id = s.next_clipboard_id();
+    s.clipboard_seq = s.clipboard_seq.saturating_add(1);
+    s.clipboard = None;
+    s.undone_object_cut = None;
+    s.recovered_object_cuts.clear();
+    s.object_clipboard = Some(crate::ObjectClipboard {
+        id,
+        // No document in this session is the source (uids start at 1), so
+        // the carried macros install as in a cross-workbook paste.
+        source_doc: 0,
+        macros: payload.macros,
+        missing_macros: payload.missing_macros,
+        objects: payload.objects,
+        cut: false,
+        pastes: 0,
+        trust: crate::Trust::FromFile,
+        cut_from: None,
+    });
+    paste_objects(s, p)
+}
+
 pub(super) fn delete_object(s: &mut Session, p: &Json) -> Result<Json> {
     let supplied = objects_param(p, "object.delete")?;
     let (sheet, refs) = check_objects(s, &supplied, "object.delete")?;

@@ -45,6 +45,34 @@ fn prims_svg(prims: &[Prim], w: f32, h: f32, style: &str) -> String {
     prims_svg_within(prims, w, h, style, usize::MAX).unwrap_or_default()
 }
 
+/// `chart` as a nested `<svg>` element at (`x`, `y`) in a larger graphic
+/// (the external clipboard rendering), empty for a degenerate size. The
+/// chart's own width/height are its anchor size in points.
+pub(crate) fn chart_svg_at(wb: &Workbook, sheet: usize, chart: &Chart, x: f32, y: f32) -> String {
+    let (w, h) = (chart.anchor.width.min(MAX_SIDE), chart.anchor.height.min(MAX_SIDE));
+    if !(w >= 1.0 && h >= 1.0) {
+        return String::new();
+    }
+    let data = gridcraft_chart::resolve(wb, sheet, chart);
+    let prims = gridcraft_chart::render(chart, &data, w, h, &HelveticaMeasure);
+    match prims_svg_within(&prims, w, h, "", MAX_PAGE_SVG_BYTES) {
+        // Nested SVG positions with x/y attributes on the element itself.
+        Some(svg) => svg.replacen("<svg ", &format!("<svg x=\"{x:.2}\" y=\"{y:.2}\" "), 1),
+        None => String::new(),
+    }
+}
+
+/// The chart's drawing primitives at its anchor size, for rasterising into
+/// a larger graphic. Empty for a degenerate size.
+pub(crate) fn chart_prims(wb: &Workbook, sheet: usize, chart: &Chart) -> Vec<Prim> {
+    let (w, h) = (chart.anchor.width.min(MAX_SIDE), chart.anchor.height.min(MAX_SIDE));
+    if !(w >= 1.0 && h >= 1.0) {
+        return Vec::new();
+    }
+    let data = gridcraft_chart::resolve(wb, sheet, chart);
+    gridcraft_chart::render(chart, &data, w, h, &HelveticaMeasure)
+}
+
 /// The `<svg>` element, or `None` as soon as it grows past `budget` bytes.
 fn prims_svg_within(prims: &[Prim], w: f32, h: f32, style: &str, budget: usize) -> Option<String> {
     let mut out = String::new();

@@ -94,6 +94,7 @@ impl SheetApp {
             spent_object_cut_id: None,
             object_clipboard_id: None,
             object_clipboard_published: false,
+            object_external_token: None,
             chart_cache: Default::default(),
             spark_cache: Default::default(),
             name_volatility: Default::default(),
