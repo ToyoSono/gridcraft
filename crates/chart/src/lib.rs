@@ -32,6 +32,7 @@ pub use resolve::{
     series_color,
 };
 pub use sparkline::{render_sparkline, render_sparkline_vector};
+pub use trend::{TrendlineCoefficients, trendline_coefficients};
 
 /// Straight (non-premultiplied) RGBA colour.
 pub type Rgba = [u8; 4];

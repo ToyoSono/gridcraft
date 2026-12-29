@@ -21,6 +21,49 @@ pub(crate) struct TrendFit {
     pub r2: Option<f64>,
 }
 
+/// A regression trendline's coefficients in the form its equation is written, for writing
+/// to cells: `(label, value)` pairs in equation order, the equation text and R².
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrendlineCoefficients {
+    pub coefficients: Vec<(String, f64)>,
+    pub equation: String,
+    pub r2: Option<f64>,
+}
+
+/// Fits `t` to `pts` and returns its coefficients: linear `y = slope·x + intercept`,
+/// exponential `y = A·e^(B·x)`, logarithmic `y = slope·ln(x) + intercept`, power
+/// `y = A·x^B`, polynomial every coefficient from the highest power down to the constant.
+/// `None` for a moving average (it has no coefficients) and for degenerate data, exactly
+/// when the drawn trendline would not appear.
+pub fn trendline_coefficients(t: &Trendline, pts: &[(f64, f64)]) -> Option<TrendlineCoefficients> {
+    let fit = fit_trendline(t, pts)?;
+    let c0 = fit.coef.first().copied().unwrap_or(0.0);
+    let c1 = fit.coef.get(1).copied().unwrap_or(0.0);
+    let coefficients = match t.kind {
+        TrendlineKind::Linear => vec![("Slope".into(), c1), ("Intercept".into(), c0)],
+        TrendlineKind::Exponential => vec![("A (y = A·e^(B·x))".into(), c0.exp()), ("B (y = A·e^(B·x))".into(), c1)],
+        TrendlineKind::Logarithmic => vec![("Slope (of ln(x))".into(), c1), ("Intercept".into(), c0)],
+        TrendlineKind::Power => vec![("A (y = A·x^B)".into(), c0.exp()), ("B (y = A·x^B)".into(), c1)],
+        TrendlineKind::Polynomial(_) => fit
+            .coef
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(k, c)| {
+                (
+                    if k == 0 { "Constant".into() } else { format!("x{} coefficient", POWERS.get(k).copied().unwrap_or("").trim_start_matches('x')) },
+                    *c,
+                )
+            })
+            .collect(),
+        TrendlineKind::MovingAverage(_) => return None,
+    };
+    if coefficients.iter().any(|(_, v)| !v.is_finite()) {
+        return None;
+    }
+    Some(TrendlineCoefficients { coefficients, equation: fit.equation(), r2: fit.r2 })
+}
+
 /// Polynomial degree in the transformed variable; `None` for moving averages.
 fn degree(k: TrendlineKind) -> Option<usize> {
     match k {

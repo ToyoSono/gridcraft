@@ -393,6 +393,9 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
             });
         }
     });
+    ui.collapsing("Trendlines & Fit", |ui| {
+        trendlines_and_fit(app, ui, id, &chart);
+    });
     ui.collapsing("Colors & Layout", |ui| {
         ui.horizontal_wrapped(|ui| {
             for p in ["colorful", "monochrome", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6"] {
@@ -442,6 +445,107 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
             ui.data_mut(|d| d.remove::<(f32, f32)>(draft));
         }
     });
+}
+
+/// The Format Chart pane's Trendlines & Fit section: add a trendline to a series, write a
+/// trendline's coefficients (and equation and R²) to cells, or open Curve Fit with this
+/// chart as the overlay target. Every action runs an engine command, so the automation
+/// interface can do the same (`chart.addElement`, `chart.trendlineCoefficients`,
+/// `data.curveFit`).
+fn trendlines_and_fit(app: &mut SheetApp, ui: &mut Ui, id: u32, chart: &gridcraft_chart::Chart) {
+    use gridcraft_chart::TrendlineKind as K;
+    if chart.series.is_empty() {
+        ui.label("This chart has no series to fit.");
+        return;
+    }
+    // Draft choices kept between frames, per chart.
+    let draft = egui::Id::unique(("gridcraft.chart_trendline_draft", id));
+    #[derive(Clone)]
+    struct Draft {
+        series: usize,
+        order: u32,
+        period: u32,
+        equation: bool,
+        r_squared: bool,
+        at: String,
+    }
+    let active = app.session.active().map(|d| d.selection.active.a1()).unwrap_or_else(|| "B20".into());
+    let mut d =
+        ui.data_mut(|m| m.get_temp::<Draft>(draft)).unwrap_or(Draft { series: 0, order: 2, period: 2, equation: true, r_squared: true, at: active });
+    d.series = d.series.min(chart.series.len() - 1);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Series:");
+        for i in 0..chart.series.len() {
+            if ui.selectable_label(d.series == i, format!("{}", i + 1)).clicked() {
+                d.series = i;
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut d.equation, "Display Equation");
+        ui.checkbox(&mut d.r_squared, "Display R²");
+    });
+    ui.label("Add trendline:");
+    ui.horizontal_wrapped(|ui| {
+        for (label, kind) in [
+            ("Linear", "linear"),
+            ("Exponential", "exponential"),
+            ("Logarithmic", "logarithmic"),
+            ("Power", "power"),
+            ("Polynomial", "polynomial"),
+            ("Moving Average", "movingAverage"),
+        ] {
+            if ui.button(label).clicked() {
+                app.run_or_alert(
+                    "chart.addElement",
+                    json!({"chart": id, "element": "trendline", "series": d.series, "type": kind, "order": d.order, "period": d.period,
+                           "displayEquation": d.equation, "displayRSquared": d.r_squared}),
+                );
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.add(egui::DragValue::new(&mut d.order).prefix("Polynomial order ").range(2..=6));
+        ui.add(egui::DragValue::new(&mut d.period).prefix("Moving average period ").range(2..=255));
+    });
+    let trendlines = chart.series.get(d.series).map(|s| s.trendlines.clone()).unwrap_or_default();
+    if trendlines.is_empty() {
+        ui.label("No trendline on this series yet.");
+    } else {
+        ui.horizontal(|ui| {
+            ui.label("Write coefficients at:");
+            ui.add(egui::TextEdit::singleline(&mut d.at).desired_width(70.0));
+        });
+        for (i, t) in trendlines.iter().enumerate() {
+            let label = match t.kind {
+                K::Linear => "Linear".to_string(),
+                K::Exponential => "Exponential".into(),
+                K::Logarithmic => "Logarithmic".into(),
+                K::Polynomial(o) => format!("Polynomial (order {o})"),
+                K::Power => "Power".into(),
+                K::MovingAverage(p) => format!("Moving Average ({p})"),
+            };
+            ui.horizontal(|ui| {
+                ui.label(&label);
+                let moving = matches!(t.kind, K::MovingAverage(_));
+                if ui.add_enabled(!moving, egui::Button::new("Write coefficients to cells")).clicked() {
+                    app.run_or_alert("chart.trendlineCoefficients", json!({"chart": id, "series": d.series, "trendline": i, "at": d.at}));
+                }
+                if moving {
+                    ui.label("(no coefficients)");
+                }
+            });
+        }
+        if ui.button("Remove trendlines from this series").clicked() {
+            app.run_or_alert("chart.addElement", json!({"chart": id, "element": "trendline", "series": d.series, "on": false}));
+        }
+    }
+    ui.separator();
+    if ui.button("Curve Fit… (arbitrary function)").clicked() {
+        app.open_dialog("curveFit", json!({"chart": id, "overlay": true}));
+    }
+    ui.label("Fits y = f(x) by least squares and can overlay the fitted curve on this chart (scatter only).");
+    ui.data_mut(|m| m.insert_temp(draft, d));
 }
 
 /// One axis of the Format Chart pane's Axes section: bounds and units (each with an Auto
