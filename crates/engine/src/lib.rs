@@ -18,6 +18,7 @@ pub mod fill;
 pub mod io;
 pub mod links;
 pub mod macros;
+pub mod object_external;
 pub mod outline;
 pub mod paper;
 pub mod pivot;
@@ -1110,7 +1111,7 @@ pub fn find_region(tag: &str) -> Result<&'static gridcraft_core::Region> {
 }
 
 /// The original objects a cut payload was copied from, by their source ids.
-fn clip_originals(clip: &ObjectClipboard) -> Vec<model::ObjRef> {
+pub(crate) fn clip_originals(clip: &ObjectClipboard) -> Vec<model::ObjRef> {
     clip.objects
         .iter()
         .map(|o| match o {

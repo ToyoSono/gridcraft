@@ -778,3 +778,75 @@ fn paste_data_in_the_cell_menu_splits_the_clipboard_text_into_columns_at_the_cel
     assert_eq!(value_at(&h, "C4"), Some(Value::number(1.0)));
     assert_eq!(value_at(&h, "D4"), Some(Value::from("a; b")));
 }
+
+#[test]
+fn copying_objects_publishes_flavours_and_a_foreign_payload_pastes_objects() {
+    // A fake system clipboard: copy_objects captures the flavours, and the
+    // paste services read back whatever HTML/text the test puts there.
+    let captured: Rc<RefCell<Vec<gridcraft_ui_egui::ObjectFlavours>>> = Rc::default();
+    let clipboard_html: Rc<RefCell<Option<String>>> = Rc::default();
+    let (cap, html_read) = (captured.clone(), clipboard_html.clone());
+    let mut session = Session::new();
+    session.new_workbook();
+    let shape = session.execute("insert.shape", json!({"kind": "ellipse", "at": "B2", "width": 120, "height": 80})).unwrap()["shape"]
+        .as_u64()
+        .unwrap() as u32;
+    let mut h = crate::common::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(
+        |ui, app: &mut SheetApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        crate::common::prepare(SheetApp::new(
+            session,
+            Services {
+                copy_objects: Some(Box::new(move |flavours| {
+                    cap.borrow_mut().push(flavours.clone());
+                    Ok(())
+                })),
+                paste_html: Some(Box::new(move || html_read.borrow().clone())),
+                ..Default::default()
+            },
+        )),
+    );
+    h.run_steps(4);
+    let shapes = |h: &egui_kittest::Harness<'static, SheetApp>| h.state().session.doc().unwrap().wb.active().unwrap().shapes.len();
+    h.state_mut().selected_objects = vec![gridcraft_engine::model::ObjRef::new(gridcraft_engine::model::ObjKind::Shape, shape)];
+    // Cut: the flavours go out, the original goes away.
+    h.input_mut().events.push(Event::Cut);
+    h.step();
+    assert_eq!(shapes(&h), 0, "the cut removed the shape");
+    let flavours = captured.borrow();
+    assert_eq!(flavours.len(), 1);
+    assert!(flavours[0].svg.contains("<ellipse"), "SVG flavour: {}", flavours[0].svg);
+    assert!(flavours[0].png.starts_with(&[0x89, b'P', b'N', b'G']), "PNG flavour");
+    assert!(flavours[0].html.contains("gridcraft-objects:v1:"), "HTML carries the payload");
+    assert!(!flavours[0].text.is_empty(), "names as text: {:?}", flavours[0].text);
+    let (own_html, names) = (flavours[0].html.clone(), flavours[0].text.clone());
+    drop(flavours);
+    // Paste with our own payload on the clipboard: the internal cut pastes
+    // once, and a second Paste does not re-paste it from the payload.
+    *clipboard_html.borrow_mut() = Some(own_html);
+    h.input_mut().events.push(Event::Paste(names.clone()));
+    h.run_steps(2);
+    assert_eq!(shapes(&h), 1, "the cut pasted back");
+    h.input_mut().events.push(Event::Paste(names.clone()));
+    h.run_steps(2);
+    assert_eq!(shapes(&h), 1, "the spent cut does not paste again from its payload");
+
+    // Another instance's payload (a different token) pastes the objects
+    // themselves, as a copy: twice pastes twice.
+    let mut other = Session::new();
+    other.new_workbook();
+    let foreign_shape = other.execute("insert.shape", json!({"kind": "rectangle", "at": "D4"})).unwrap()["shape"].as_u64().unwrap();
+    other.execute("object.copy", json!({"kind": "shape", "id": foreign_shape})).unwrap();
+    let foreign_html = other.execute("object.copyExternal", json!({"text": "Rectangle 1"})).unwrap()["html"].as_str().unwrap().to_string();
+    *clipboard_html.borrow_mut() = Some(foreign_html);
+    h.state_mut().paste_external("Rectangle 1".into());
+    h.run_steps(2);
+    assert_eq!(shapes(&h), 2, "the foreign object pasted");
+    assert_eq!(h.state().selected_objects.len(), 1, "the pasted object is selected");
+    h.state_mut().paste_external("Rectangle 1".into());
+    h.run_steps(2);
+    assert_eq!(shapes(&h), 3, "a foreign copy pastes again");
+}

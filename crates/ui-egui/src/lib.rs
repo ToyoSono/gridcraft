@@ -91,7 +91,7 @@ mod services;
 mod state;
 
 pub use clock::{monotonic_ms, now_ms};
-pub use services::{Chrome, DeliveryDone, Inbox, Services};
+pub use services::{Chrome, DeliveryDone, Inbox, ObjectFlavours, Services};
 pub use state::{NoticeKind, OpenWindow, SaveAnswer, SaveLossAnswer, SheetView};
 pub mod desktop_theme;
 
@@ -391,6 +391,12 @@ pub struct SheetApp {
     /// copied: only published names become the spent-cut marker, so pre-existing host
     /// text is never claimed as the cut's.
     object_clipboard_published: bool,
+    /// The token of the object copy this window last published to the system
+    /// clipboard (or last pasted from another instance): the HTML flavour's
+    /// payload marker carries it, so Paste tells this window's own copy —
+    /// internal clipboard and cut custody authoritative — from another
+    /// GridCraft instance's, which pastes from the payload.
+    object_external_token: Option<String>,
     /// Rendered charts kept between frames ([`chartcache`]).
     pub(crate) chart_cache: std::sync::Mutex<chartcache::ChartCache>,
     /// Laid-out sparklines kept between frames ([`sparkcache`]).

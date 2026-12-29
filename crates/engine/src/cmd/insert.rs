@@ -28,8 +28,8 @@ use chart::{chart_delete, chart_set, chart_switch, insert_chart};
 use cond_format::{add_cf, clear_cf, insert_icon, manage_cf};
 use links::{comment, delete_comment, insert_link, open_link, reply_comment, resolve_comment, show_note};
 use objects::{
-    copy_objects, delete_object, duplicate_objects, insert_picture, insert_shape, insert_sparkline, move_object, paste_objects, set_anchor_mode,
-    shape_set_text,
+    copy_external_objects, copy_objects, delete_object, duplicate_objects, insert_picture, insert_shape, insert_sparkline, move_object,
+    paste_external_objects, paste_objects, set_anchor_mode, shape_set_text,
 };
 use table::{format_as_table, insert_table, table_convert, table_flag, table_rename, table_style, table_total_fn};
 pub fn specs() -> Vec<CommandSpec> {
@@ -196,6 +196,25 @@ pub fn specs() -> Vec<CommandSpec> {
             "{dx?, dy?} → {objects: [{kind, id}, …]} (the objects object.copy held, on the active sheet with fresh ids; each paste of a copy lands dx/dy points further, 12 by default; a cut pastes once)",
             has_doc,
             paste_objects
+        ),
+        cmd!(
+            query
+            "object.copyExternal",
+            "Copy Objects for Other Apps",
+            [],
+            None,
+            "{text?} → {svg, pngBase64, html, token, width, height, payload} (the object clipboard rendered for the system clipboard: SVG and PNG graphics, and HTML carrying the objects for another GridCraft instance; text is the object names)",
+            has_doc,
+            copy_external_objects
+        ),
+        cmd!(
+            "object.pasteExternal",
+            "Paste Objects from Other Apps",
+            [],
+            None,
+            "{clipboardHtml} → {objects: [{kind, id}, …]} (the objects another GridCraft instance copied, from the HTML flavour's payload; validated, macros installed renamed on conflict, destination left untrusted)",
+            has_doc,
+            paste_external_objects
         ),
         cmd!(
             "object.move",

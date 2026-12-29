@@ -108,8 +108,11 @@ impl CommandSpec {
 }
 
 /// Params that hold a secret: `password`, or a name ending in `Password`.
+/// `clipboardHtml` (the external object payload a paste carries) is left out
+/// for size as much as secrecy: it can hold whole pictures and macros, and
+/// neither the journal nor a recorded script should keep a copy.
 pub fn is_secret_param(key: &str) -> bool {
-    key == "password" || key.ends_with("Password")
+    key == "password" || key.ends_with("Password") || key == "clipboardHtml"
 }
 
 /// The params as the journal records them: secret params are left out, so a password never

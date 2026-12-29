@@ -2724,3 +2724,103 @@ fn deleting_an_equation_by_its_shape_alias_replies_with_the_supplied_reference()
     assert_eq!(out["deleted"], json!({ "kind": "shape", "id": equation }), "the reply keeps the reference as supplied");
     assert!(sheet(&s, 0).shapes.is_empty(), "the equation is deleted");
 }
+
+#[test]
+fn external_copy_renders_graphics_and_the_payload_pastes_in_another_session() {
+    // One session copies a chart and a shape; a fresh session (another
+    // GridCraft instance) pastes the objects themselves from the payload.
+    let mut s = s();
+    let objs = every_kind(&mut s);
+    let picked = [objs[0], objs[2]];
+    s.execute("object.copy", json!({"objects": objects_json(&picked)})).unwrap();
+    let out = s.execute("object.copyExternal", json!({"text": "Chart 1\nEllipse 1"})).unwrap();
+    let svg = out["svg"].as_str().unwrap();
+    assert!(svg.starts_with("<svg ") && svg.contains("<ellipse"), "the shape is in the SVG: {svg}");
+    assert!(svg.contains("East") || svg.contains("Qty"), "the chart's text is in the SVG");
+    let png = crate::io::base64_decode(out["pngBase64"].as_str().unwrap()).unwrap();
+    assert!(png.starts_with(&[0x89, b'P', b'N', b'G']), "the PNG flavour is a PNG");
+    let html = out["html"].as_str().unwrap().to_string();
+    assert_eq!(out["payload"], json!(true));
+    assert_eq!(crate::object_external::external_object_token(&html).as_deref(), out["token"].as_str());
+    assert!(html.contains("data:image/svg+xml;base64,"), "the HTML carries the graphic too");
+
+    let mut other = super::s();
+    let pasted = refs_of(&other.execute("object.pasteExternal", json!({"clipboardHtml": html})).unwrap());
+    assert_eq!(pasted.len(), 2);
+    assert_eq!(pasted[0].kind, ObjKind::Chart);
+    assert_eq!(pasted[1].kind, ObjKind::Shape);
+    assert!(sheet(&other, 0).has_object(pasted[0]) && sheet(&other, 0).has_object(pasted[1]));
+    // The pasted set is the object clipboard now: Paste again, one step further.
+    let again = refs_of(&other.execute("object.paste", json!({})).unwrap());
+    assert_eq!(again.len(), 2);
+    assert_ne!(again[0].id, pasted[0].id);
+    // The journal never keeps the payload.
+    assert!(other.journal.iter().all(|(_, p)| p.get("clipboardHtml").is_none()), "the payload stays out of the journal");
+}
+
+#[test]
+fn an_external_button_installs_its_macro_renamed_and_asks_before_running() {
+    let mut s = s();
+    s.execute(
+        "macro.save",
+        json!({"name": "Mark", "inputs": [{"name": "Input", "kind": "range"}], "steps": [{"command": "cell.set", "params": {"cell": "Input.cell(1,1)", "input": "from-payload"}}], "output": {"onConflict": "overwrite"}}),
+    )
+    .unwrap();
+    let button = id_of(&s.execute("insert.button", json!({"text": "Go", "macro": "Mark"})).unwrap(), "control");
+    s.execute("object.copy", json!({"kind": "control", "id": button})).unwrap();
+    let html = s.execute("object.copyExternal", json!({"text": "Go"})).unwrap()["html"].as_str().unwrap().to_string();
+
+    // The destination already has a different macro called Mark.
+    let mut other = super::s();
+    other
+        .execute(
+            "macro.save",
+            json!({"name": "Mark", "inputs": [{"name": "Input", "kind": "range"}], "steps": [{"command": "cell.set", "params": {"cell": "Input.cell(1,1)", "input": "local"}}], "output": {"onConflict": "overwrite"}}),
+        )
+        .unwrap();
+    let pasted = refs_of(&other.execute("object.pasteExternal", json!({"clipboardHtml": html})).unwrap());
+    let names: Vec<&str> = other.doc().unwrap().wb.macros.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["Mark", "Mark (2)"], "the carried macro installs renamed on conflict");
+    let control = &sheet(&other, 0).controls[0];
+    assert_eq!(control.id, pasted[0].id);
+    assert!(
+        matches!(&control.action, Some(gridcraft_model::ControlAction::Macro { name, .. }) if name == "Mark (2)"),
+        "the button points at the installed macro: {:?}",
+        control.action
+    );
+    // Untrusted: pressing asks first, and the local Mark is untouched.
+    assert_eq!(other.doc().unwrap().trust, crate::Trust::FromFile);
+    assert!(
+        matches!(other.execute("control.press", json!({"id": pasted[0].id})), Err(crate::EngineError::Approve(_))),
+        "pressing the pasted button asks before running"
+    );
+}
+
+#[test]
+fn an_external_payload_is_validated_before_anything_pastes() {
+    let mut s = s();
+    // No marker, garbage base64, and a newer version are all refused.
+    for html in [
+        "<p>hello</p>".to_string(),
+        "<!--gridcraft-objects:v1:tok:not-base64!!!-->".to_string(),
+        format!("<!--gridcraft-objects:v1:tok:{}-->", crate::io::base64_encode(br#"{"v":2,"objects":[]}"#)),
+        format!("<!--gridcraft-objects:v1:tok:{}-->", crate::io::base64_encode(br#"{"v":1,"objects":[]}"#)),
+    ] {
+        assert!(s.execute("object.pasteExternal", json!({"clipboardHtml": html})).is_err(), "{html}");
+    }
+    // Oversize HTML is refused before parsing.
+    let big = format!("<!--gridcraft-objects:v1:tok:{}-->", "A".repeat(33 * 1024 * 1024));
+    assert!(s.execute("object.pasteExternal", json!({"clipboardHtml": big})).is_err());
+    // A shape placed outside the sheet, and a picture with a scriptable
+    // type, are refused whole.
+    let shape = json!({"v": 1, "objects": [{"kind": "shape", "shape": {
+        "id": 1, "kind": "Rectangle",
+        "anchor": {"cell": {"col": 999999, "row": 0}, "dx": 0.0, "dy": 0.0, "width": 10.0, "height": 10.0},
+        "fill": "Auto", "line": "Auto", "text": ""
+    }}]});
+    let html = format!("<!--gridcraft-objects:v1:tok:{}-->", crate::io::base64_encode(shape.to_string().as_bytes()));
+    assert!(s.execute("object.pasteExternal", json!({"clipboardHtml": html})).is_err());
+    assert!(sheet(&s, 0).shapes.is_empty(), "nothing pasted");
+    // Nothing copied yet: the external rendering says so.
+    assert!(s.execute("object.copyExternal", json!({})).is_err());
+}

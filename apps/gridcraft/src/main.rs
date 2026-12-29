@@ -24,6 +24,8 @@ mod apple_events;
 #[cfg(test)]
 mod build_channel;
 mod build_flavor;
+#[cfg(target_os = "windows")]
+mod clipboard_windows;
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 mod graphics;
 mod launch_profile;
@@ -268,6 +270,10 @@ fn services() -> Services {
             clipboard.as_mut().ok_or("clipboard unavailable")?.set_html(html, Some(text)).map_err(|e| e.to_string())
         })),
         paste_html: Some(Box::new(move || read_clipboard(&html_clipboard, |clipboard| clipboard.get().html()))),
+        // Windows writes every object flavour at once (SVG/PNG/HTML/text);
+        // elsewhere the HTML flavour and names go through copy_html above.
+        #[cfg(target_os = "windows")]
+        copy_objects: Some(Box::new(|flavours| clipboard_windows::copy_objects(flavours))),
         paste_text: Some(Box::new(move || read_clipboard(&text_clipboard, |clipboard| clipboard.get_text()))),
         paste_image: Some(Box::new(move || {
             let image = read_clipboard(&image_clipboard, |clipboard| clipboard.get_image())?;

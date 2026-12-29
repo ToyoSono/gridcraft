@@ -40,11 +40,14 @@ impl SheetApp {
         ctx.copy_text(text.to_string());
     }
 
-    /// Copies (or cuts) the selected objects to the internal object clipboard. Their names go
-    /// to the system clipboard as text, so Cmd/Ctrl+V reaches Paste even when it held no text
-    /// and other apps get the names; Paste tells from that text whether the clipboard has
-    /// moved on since. Without a context (a script's `object.copy`) the clipboard is left
-    /// alone and what it held is noted instead.
+    /// Copies (or cuts) the selected objects to the internal object clipboard, and publishes
+    /// them to the system clipboard for other applications: an SVG graphic, a PNG rendering,
+    /// HTML carrying the objects themselves for another GridCraft instance, and their names
+    /// as text, so Cmd/Ctrl+V reaches Paste even when it held no text and other apps get a
+    /// graphic or the names. Paste tells from the names text and the payload's copy token
+    /// whether the clipboard has moved on since. A host that cannot publish the flavours
+    /// (or fails to) gets the names alone, as before. Without a context (a script's
+    /// `object.copy`) the clipboard is left alone and what it held is noted instead.
     pub fn copy_selected_objects(&mut self, cut: bool, ctx: Option<&egui::Context>) {
         if self.selected_objects.is_empty() {
             return;
@@ -53,7 +56,7 @@ impl SheetApp {
         match self.run("object.copy", json!({"objects": self.selected_objects_json(), "cut": cut})) {
             Ok(_) => {
                 if let Some(ctx) = ctx {
-                    ctx.copy_text(names.clone());
+                    self.publish_object_copy(ctx, &names);
                     self.object_clipboard_text = Some(Some(names));
                     self.object_clipboard_published = true;
                     self.object_clipboard_image = Some(None);
@@ -63,6 +66,85 @@ impl SheetApp {
                 }
                 if cut {
                     self.selected_objects.clear();
+                }
+            }
+            Err(e) => self.alert(e),
+        }
+    }
+
+    /// Puts the just-copied objects on the system clipboard in every flavour the host can
+    /// publish, falling back to the HTML flavour, then to the names as plain text. Records
+    /// the copy's token when the HTML payload went out, so Paste can tell this window's own
+    /// copy from another instance's.
+    fn publish_object_copy(&mut self, ctx: &egui::Context, names: &str) {
+        self.object_external_token = None;
+        if self.services.copy_objects.is_none() && self.services.copy_html.is_none() {
+            ctx.copy_text(names.to_string());
+            return;
+        }
+        let rendered = match self.run("object.copyExternal", json!({"text": names})) {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                log::warn!("objects could not be rendered for the clipboard; copying their names: {error}");
+                ctx.copy_text(names.to_string());
+                return;
+            }
+        };
+        let token = rendered.get("token").and_then(Json::as_str).map(str::to_string);
+        let html = rendered.get("html").and_then(Json::as_str).unwrap_or_default().to_string();
+        if let Some(copy_objects) = &mut self.services.copy_objects {
+            let flavours = crate::ObjectFlavours {
+                svg: rendered.get("svg").and_then(Json::as_str).unwrap_or_default().to_string(),
+                png: rendered.get("pngBase64").and_then(Json::as_str).and_then(gridcraft_engine::io::base64_decode).unwrap_or_default(),
+                html: html.clone(),
+                text: names.to_string(),
+            };
+            match copy_objects(&flavours) {
+                Ok(()) => {
+                    self.object_external_token = token;
+                    return;
+                }
+                Err(error) => log::warn!("object clipboard flavours unavailable; copying HTML and names: {error}"),
+            }
+        }
+        if let Some(copy_html) = &mut self.services.copy_html {
+            match copy_html(&html, names) {
+                Ok(()) => {
+                    self.object_external_token = token;
+                    return;
+                }
+                Err(error) => log::warn!("HTML clipboard unavailable; copying object names: {error}"),
+            }
+        }
+        ctx.copy_text(names.to_string());
+    }
+
+    /// The HTML flavour on the system clipboard when it carries another GridCraft
+    /// instance's objects: a payload marker whose token is not this window's last
+    /// published (or pasted) copy. This window's own copy pastes from the internal
+    /// clipboard instead, so a cut's custody and spent state stay authoritative.
+    fn foreign_object_html(&mut self) -> Option<String> {
+        let html = self.services.paste_html.as_mut().and_then(|read| read())?;
+        let token = gridcraft_engine::object_external::external_object_token(&html)?;
+        (self.object_external_token.as_deref() != Some(token.as_str())).then_some(html)
+    }
+
+    /// Pastes objects another GridCraft instance copied, from the HTML flavour's payload,
+    /// and selects the pasted set. The payload's token becomes this window's, so a second
+    /// Paste pastes the internal copy (one step further) rather than re-reading the payload.
+    fn paste_external_objects(&mut self, html: String, text: Option<String>) {
+        let token = gridcraft_engine::object_external::external_object_token(&html);
+        match self.run("object.pasteExternal", json!({"clipboardHtml": html})) {
+            Ok(reply) => {
+                self.object_external_token = token;
+                self.select_reply_objects(&reply);
+                self.object_clipboard_id = self.session.object_clipboard.as_ref().map(|c| c.copy_id());
+                self.object_clipboard_published = false;
+                // The names text that came with the payload is what the
+                // clipboard holds for this copy now, whether or not the
+                // host could be sampled for it during the paste.
+                if let Some(text) = text {
+                    self.object_clipboard_text = Some(Some(text));
                 }
             }
             Err(e) => self.alert(e),
@@ -93,8 +175,13 @@ impl SheetApp {
             Ok(reply) => {
                 self.select_reply_objects(&reply);
                 if self.session.object_clipboard.is_none() {
-                    // A cut pastes once; the copy is spent.
+                    // A cut pastes once; the copy is spent. Its token stays:
+                    // the clipboard still holds this copy's payload, and a
+                    // second Paste must not take it for another instance's
+                    // copy and paste the cut again from the payload.
+                    let token = self.object_external_token.take();
                     self.forget_object_copy();
+                    self.object_external_token = token;
                 } else if let Some(clip) = &self.session.object_clipboard {
                     // Another returned cut took the clipboard behind the one
                     // just pasted: it is the current copy now, under the
@@ -109,6 +196,15 @@ impl SheetApp {
     /// Notes what the system clipboard holds now that objects were copied without publishing
     /// to it, so Paste can tell whether it has moved on since.
     pub(crate) fn note_object_copy(&mut self) {
+        // Whatever payload the clipboard already held is not newer than this
+        // copy: note its token too, so Paste does not take it for another
+        // instance's newer copy over the one just made here.
+        self.object_external_token = self
+            .services
+            .paste_html
+            .as_mut()
+            .and_then(|read| read())
+            .and_then(|html| gridcraft_engine::object_external::external_object_token(&html));
         self.object_clipboard_text = Some(self.system_clipboard_text());
         self.object_clipboard_published = false;
         self.object_clipboard_image = Some(self.services.paste_image.as_mut().and_then(|read| read()).map(|image| picture_fingerprint(&image)));
@@ -126,6 +222,7 @@ impl SheetApp {
         self.object_clipboard_published = false;
         self.object_clipboard_image = None;
         self.object_clipboard_id = None;
+        self.object_external_token = None;
         // The suspended cut goes too: whatever replaced this copy replaced it as
         // well, so a later Redo cannot revive it over the newer clipboard.
         self.session.clear_object_clipboard();
@@ -160,6 +257,12 @@ impl SheetApp {
     /// clipboard is pasted instead, which reports "Nothing to paste.". Other text means the
     /// clipboard has moved on, so the cut's text is forgotten and pastes normally later.
     pub fn paste_external(&mut self, text: String) {
+        // Another GridCraft instance's objects win over everything else here,
+        // including an internal copy whose names text happens to match: the
+        // payload's token, not the text, says whose copy the clipboard holds.
+        if let Some(html) = self.foreign_object_html() {
+            return self.paste_external_objects(html, Some(text));
+        }
         // The text that was on the clipboard when objects were copied: the object copy is
         // the newer one. Other text was copied elsewhere since and pastes into the cells.
         if self.object_copy_is_current(Some(&text)) {
@@ -192,6 +295,11 @@ impl SheetApp {
     /// the text that was there when GridCraft last copied without publishing, GridCraft's own
     /// clipboard is pasted.
     pub fn paste_from_clipboard(&mut self) {
+        // Another GridCraft instance's objects, as in `paste_external`.
+        if let Some(html) = self.foreign_object_html() {
+            let text = self.system_clipboard_text();
+            return self.paste_external_objects(html, text);
+        }
         // A host that cannot read the clipboard at all (the web) cannot say the copy moved
         // on, so the internal object clipboard is what Paste has.
         if self.services.paste_text.is_none() && self.services.paste_image.is_none() && self.session.object_clipboard.is_some() {
@@ -249,6 +357,11 @@ impl SheetApp {
 
     /// Cmd/Ctrl+V with a picture and no text on the clipboard (egui's `Event::PasteImage`).
     pub fn paste_color_image(&mut self, image: &egui::ColorImage) {
+        // Another GridCraft instance's objects: the picture is their PNG
+        // rendering, and the objects themselves are what Paste should give.
+        if let Some(html) = self.foreign_object_html() {
+            return self.paste_external_objects(html, None);
+        }
         // A picture with no text, when the clipboard held text or no picture at the object
         // copy, was copied elsewhere since and wins; otherwise the objects paste.
         if self.session.object_clipboard.is_some() {
