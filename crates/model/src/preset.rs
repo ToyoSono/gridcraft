@@ -1034,8 +1034,9 @@ pub struct Connector {
     pub bend: Option<f32>,
     /// Manual interior route points in sheet points (draw.io-style bends).
     /// Empty means the route is automatic. Segment/waypoint drags fill this
-    /// with the whole interior of the route, so later shape moves can shift
-    /// the bends gradually instead of snapping back to the automatic route.
+    /// with the whole interior of the route. Bends keep their absolute
+    /// positions when a glued shape moves; only the segment next to the
+    /// moved endpoint stretches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waypoints: Vec<Pt>,
     /// Explicit free endpoints in sheet points. The anchor box is the whole
@@ -1335,6 +1336,210 @@ fn manual_elbow(s: Pt, e: Pt, sd: Pt, ed: Pt, waypoints: &[Pt]) -> Vec<Pt> {
     simplify_route(pts)
 }
 
+/// Whether an adapted route is still geometrically valid: orthogonal,
+/// no segment inverted against its old direction, perpendicular
+/// exit/entry, no crossing a connected shape, no self-intersection.
+fn adapted_route_valid(pts: &[Pt], old_dirs: &[Pt], sd: Pt, ed: Pt, boxes: &[(f32, f32, f32, f32)]) -> bool {
+    let eps = 0.01;
+    // Validate: orthogonal, no segment inverted against its old direction,
+    // perpendicular exit/entry, no crossing a connected shape, and no
+    // self-intersection between non-adjacent segments.
+    for (i, w) in pts.windows(2).enumerate() {
+        let (a, b) = (w[0], w[1]);
+        let len = (a.0 - b.0).abs() + (a.1 - b.1).abs();
+        if len < eps {
+            continue;
+        }
+        if (a.0 - b.0).abs() >= eps && (a.1 - b.1).abs() >= eps {
+            return false;
+        }
+        let sgn = |v: f32| {
+            if v > eps {
+                1.0
+            } else if v < -eps {
+                -1.0
+            } else {
+                0.0
+            }
+        };
+        let dir = (sgn(b.0 - a.0), sgn(b.1 - a.1));
+        let old = old_dirs[i];
+        if old != (0.0, 0.0) && dir != old {
+            return false;
+        }
+        if boxes.iter().any(|bx| segment_crosses_box(a, b, *bx)) {
+            return false;
+        }
+    }
+    if sd != (0.0, 0.0) {
+        let Some(first) = pts.windows(2).find(|w| (w[0].0 - w[1].0).abs() + (w[0].1 - w[1].1).abs() >= eps) else { return false };
+        if (first[1].0 - first[0].0) * sd.0 + (first[1].1 - first[0].1) * sd.1 <= eps {
+            return false;
+        }
+    }
+    if ed != (0.0, 0.0) {
+        let Some(last) = pts.windows(2).rev().find(|w| (w[0].0 - w[1].0).abs() + (w[0].1 - w[1].1).abs() >= eps) else { return false };
+        if (last[1].0 - last[0].0) * ed.0 + (last[1].1 - last[0].1) * ed.1 >= -eps {
+            return false;
+        }
+    }
+    for i in 0..pts.len() - 1 {
+        for j in i + 2..pts.len() - 1 {
+            let (a, b, c, d) = (pts[i], pts[i + 1], pts[j], pts[j + 1]);
+            let cross = |p: Pt, q: Pt, r: Pt| (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0);
+            let (d1, d2, d3, d4) = (cross(c, d, a), cross(c, d, b), cross(a, b, c), cross(a, b, d));
+            if ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps)) && ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Adapt the previous elbow route to moved endpoints, preserving its
+/// topology: interior bends keep their absolute positions, only the first
+/// and last interior points slide along their segment to stay aligned with
+/// the moved endpoints, so adjacent segments stretch or shrink and no bend
+/// appears, disappears or flips side. Returns `None` when the old topology
+/// is no longer geometrically valid (a segment would invert, cross a
+/// connected shape, self-intersect, or leave/enter against its side), in
+/// which case the caller re-routes from scratch. With `manual`, bends or
+/// segments that a moved shape now covers are first nudged out by shifting
+/// the whole segment line to just outside the shape.
+pub fn adapt_elbow_route(prev: &[Pt], s: Pt, e: Pt, sd: Pt, ed: Pt, bounds: &[Option<(f32, f32, f32, f32)>; 2], manual: bool) -> Option<Vec<Pt>> {
+    if prev.len() < 2 || !prev.iter().all(|p| p.0.is_finite() && p.1.is_finite()) {
+        return None;
+    }
+    let sd = cardinal_dir(sd, s, e);
+    let ed = cardinal_dir(ed, e, s);
+    let eps = 0.01;
+    let axis = |a: Pt, b: Pt| -> Option<bool> {
+        // Some(true) = horizontal, Some(false) = vertical.
+        if (a.1 - b.1).abs() < eps && (a.0 - b.0).abs() >= eps {
+            Some(true)
+        } else if (a.0 - b.0).abs() < eps && (a.1 - b.1).abs() >= eps {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let mut pts: Vec<Pt> = prev.to_vec();
+    // The old route must be a proper orthogonal polyline.
+    for w in pts.windows(2) {
+        if axis(w[0], w[1]).is_none() && (w[0].0 - w[1].0).abs() + (w[0].1 - w[1].1).abs() >= eps {
+            return None;
+        }
+    }
+    let old_dirs: Vec<(f32, f32)> = pts
+        .windows(2)
+        .map(|w| {
+            let sgn = |v: f32| {
+                if v > eps {
+                    1.0
+                } else if v < -eps {
+                    -1.0
+                } else {
+                    0.0
+                }
+            };
+            (sgn(w[1].0 - w[0].0), sgn(w[1].1 - w[0].1))
+        })
+        .collect();
+    pts[0] = s;
+    if let Some(last) = pts.last_mut() {
+        *last = e;
+    }
+    if pts.len() > 2 {
+        // Slide the first interior point along its segment to align with
+        // the (possibly moved) start; likewise the last interior point.
+        match axis(prev[0], prev[1]) {
+            Some(true) => pts[1].1 = s.1,
+            Some(false) => pts[1].0 = s.0,
+            None => {}
+        }
+        let n = pts.len();
+        match axis(prev[n - 2], prev[n - 1]) {
+            Some(true) => pts[n - 2].1 = e.1,
+            Some(false) => pts[n - 2].0 = e.0,
+            None => {}
+        }
+        // If a moved endpoint would swallow its stub segment (the bend
+        // ends up behind the endpoint, inverting the segment), slide
+        // that bend along to restore the stub instead of re-routing:
+        // the middle segment moves, but the topology and loop side stay.
+        if n > 3 {
+            if sd != (0.0, 0.0) && (pts[1].0 - s.0) * sd.0 + (pts[1].1 - s.1) * sd.1 < CONNECTOR_STUB {
+                pts[1].0 = s.0 + sd.0 * CONNECTOR_STUB;
+                pts[1].1 = s.1 + sd.1 * CONNECTOR_STUB;
+                // Keep the next segment orthogonal to the slid bend.
+                match axis(prev[1], prev[2]) {
+                    Some(true) => pts[2].1 = pts[1].1,
+                    Some(false) => pts[2].0 = pts[1].0,
+                    None => {}
+                }
+            }
+            if ed != (0.0, 0.0) && (pts[n - 2].0 - e.0) * ed.0 + (pts[n - 2].1 - e.1) * ed.1 < CONNECTOR_STUB {
+                pts[n - 2].0 = e.0 + ed.0 * CONNECTOR_STUB;
+                pts[n - 2].1 = e.1 + ed.1 * CONNECTOR_STUB;
+                match axis(prev[n - 3], prev[n - 2]) {
+                    Some(true) => pts[n - 3].1 = pts[n - 2].1,
+                    Some(false) => pts[n - 3].0 = pts[n - 2].0,
+                    None => {}
+                }
+            }
+        }
+    }
+    let boxes: Vec<(f32, f32, f32, f32)> = bounds.iter().flatten().copied().collect();
+    {
+        // Nudge covered bends/segments out of a moved shape by shifting
+        // the segment line, keeping every bend and the topology. Manual
+        // bends nudge minimally; automatic routes keep stub clearance.
+        let clear = if manual { 6.0 } else { CONNECTOR_STUB };
+        for _ in 0..16 {
+            let mut shifted = false;
+            'scan: for bx in &boxes {
+                for i in 0..pts.len() - 1 {
+                    let (a, b) = (pts[i], pts[i + 1]);
+                    if !segment_crosses_box(a, b, *bx) {
+                        continue;
+                    }
+                    // The first/last segment belongs to an endpoint on the
+                    // shape's edge; it cannot be shifted away.
+                    if i == 0 || i + 2 == pts.len() {
+                        continue;
+                    }
+                    if (a.0 - b.0).abs() < eps {
+                        // Vertical segment inside the box's x-range: move
+                        // its line to the nearer side.
+                        let left = bx.0 - clear;
+                        let right = bx.0 + bx.2 + clear;
+                        let nx = if (a.0 - left).abs() <= (a.0 - right).abs() { left } else { right };
+                        let dx = nx - a.0;
+                        pts[i].0 += dx;
+                        pts[i + 1].0 += dx;
+                    } else {
+                        let top = bx.1 - clear;
+                        let bottom = bx.1 + bx.3 + clear;
+                        let ny = if (a.1 - top).abs() <= (a.1 - bottom).abs() { top } else { bottom };
+                        let dy = ny - a.1;
+                        pts[i].1 += dy;
+                        pts[i + 1].1 += dy;
+                    }
+                    shifted = true;
+                    break 'scan;
+                }
+            }
+            if !shifted {
+                break;
+            }
+        }
+    }
+    if !adapted_route_valid(&pts, &old_dirs, sd, ed, &boxes) {
+        return None;
+    }
+    Some(simplify_route(pts))
+}
+
 /// What a connector route is computed from: endpoints, the outward
 /// directions at glued ends (zero for free ends), the glued shapes' boxes,
 /// manual bends (empty = automatic route) and the legacy bend fraction.
@@ -1546,6 +1751,74 @@ mod tests {
         });
         assert!(r.iter().any(|p| p.0 > a.0 + a.2), "{r:?}");
         assert!(r.iter().any(|p| p.0 < b.0), "{r:?}");
+    }
+
+    #[test]
+    fn adapted_route_keeps_topology_when_shapes_move() {
+        // Toyohide's figure: two stacked boxes, three connectors. Moving a
+        // box must keep the bend count and the loop side, with interior
+        // bends staying put; only end segments stretch.
+        let a = (100.0, 40.0, 120.0, 60.0);
+        let b = (100.0, 220.0, 120.0, 60.0);
+        let site = |bx: (f32, f32, f32, f32), idx: u8| {
+            let (fx, fy) = connection_sites()[idx as usize];
+            (bx.0 + fx * bx.2, bx.1 + fy * bx.3)
+        };
+        let route = |sb: (f32, f32, f32, f32), si: u8, eb: (f32, f32, f32, f32), ei: u8| {
+            connector_route_full(RouteSpec {
+                kind: ConnectorKind::Elbow,
+                s: site(sb, si),
+                e: site(eb, ei),
+                sd: site_dir(si),
+                ed: site_dir(ei),
+                bend: None,
+                waypoints: &[],
+                bounds: [Some(sb), Some(eb)],
+            })
+        };
+        // (start box, start site, end box, end site): crank (boxes offset
+        // so it starts bent), loop, right-to-left.
+        let b_off = (b.0 + 70.0, b.1, b.2, b.3);
+        for (sb, si, eb, ei) in [(a, 2u8, b_off, 0u8), (b, 2, a, 0), (a, 3, b, 1)] {
+            let r0 = route(sb, si, eb, ei);
+            for (dx, dy) in [(30.0, 0.0), (-25.0, 0.0), (0.0, 35.0), (0.0, -20.0), (45.0, 25.0), (-40.0, -15.0)] {
+                // Move the end box; then the start box instead.
+                for moved_end in [true, false] {
+                    let (sb2, eb2) = if moved_end { (sb, (eb.0 + dx, eb.1 + dy, eb.2, eb.3)) } else { ((sb.0 + dx, sb.1 + dy, sb.2, sb.3), eb) };
+                    let r = adapt_elbow_route(&r0, site(sb2, si), site(eb2, ei), site_dir(si), site_dir(ei), &[Some(sb2), Some(eb2)], false)
+                        .unwrap_or_else(|| panic!("{si}->{ei} move ({dx},{dy}) end={moved_end} should adapt {r0:?}"));
+                    assert_eq!(r.len(), r0.len(), "{si}->{ei} move ({dx},{dy}) end={moved_end}: {r0:?} -> {r:?}");
+                    // The loop side is preserved: bends stay on the same
+                    // side of both boxes as before the move.
+                    let side = |r: &[Pt]| r.iter().map(|p| p.0).fold(f32::INFINITY, f32::min) < sb.0.min(eb.0);
+                    assert_eq!(side(&r), side(&r0), "{si}->{ei} loop side flipped: {r0:?} -> {r:?}");
+                    for w in r.windows(2) {
+                        assert!(!segment_crosses_box(w[0], w[1], sb2) && !segment_crosses_box(w[0], w[1], eb2), "{r:?}");
+                    }
+                }
+            }
+        }
+        // A move that would invert the crank refuses adaptation (caller
+        // re-routes): end box dragged far past the start box sideways.
+        let r0 = route(a, 2, b_off, 0);
+        let eb2 = (b.0 - 260.0, b.1, b.2, b.3);
+        assert!(adapt_elbow_route(&r0, site(a, 2), site(eb2, 0), site_dir(2), site_dir(0), &[Some(a), Some(eb2)], false).is_none());
+        // Manual bends stay absolute; a shape moved over a bend nudges the
+        // segment line out instead of adding a kink.
+        let manual = vec![(160.0, 100.0), (160.0, 160.0), (60.0, 160.0), (60.0, 22.0), (160.0, 22.0), (160.0, 40.0)];
+        let covered = (20.0, 80.0, 80.0, 60.0); // covers the x=60 segment
+        let r = adapt_elbow_route(&manual, (160.0, 100.0), (160.0, 40.0), (0.0, 1.0), (0.0, -1.0), &[None, Some(covered)], true).expect("nudged");
+        assert_eq!(r.len(), manual.len(), "{r:?}");
+        assert!(
+            r.iter().all(|p| p.0 <= covered.0 - 6.0 + 0.01
+                || p.0 >= covered.0 + covered.2 + 6.0 - 0.01
+                || p.1 < covered.1
+                || p.1 > covered.1 + covered.3),
+            "{r:?}"
+        );
+        for w in r.windows(2) {
+            assert!(!segment_crosses_box(w[0], w[1], covered), "{r:?}");
+        }
     }
 
     #[test]

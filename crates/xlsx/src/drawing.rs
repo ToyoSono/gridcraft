@@ -367,6 +367,8 @@ fn reconstruct_connector_routes(sheet: &mut Sheet) {
             {
                 c.waypoints = waypoints;
                 c.bend = None;
+                c.route.clear();
+                c.route_box = None;
                 changed = true;
             }
         }

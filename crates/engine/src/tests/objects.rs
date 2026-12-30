@@ -3106,3 +3106,46 @@ fn connector_route_loops_around_and_manual_bends_follow_shape_moves() {
     assert!(sh.shapes.iter().find(|x| x.id == c).unwrap().format.connector.as_ref().unwrap().waypoints.is_empty(), "reattach clears bends");
     assert!(s.execute("connector.setRoute", json!({"id": c, "waypoints": "nope"})).is_err());
 }
+
+#[test]
+fn connector_route_topology_is_stable_across_shape_moves() {
+    let mut s = s();
+    let a = id_of(&s.execute("insert.shape", json!({"preset": "rect", "at": "C2", "width": 120, "height": 60})).unwrap(), "shape");
+    let b = id_of(&s.execute("insert.shape", json!({"preset": "rect", "at": "C10", "width": 120, "height": 60})).unwrap(), "shape");
+    // Loop-around connector: bottom of the lower box into the top of the upper.
+    let c = id_of(
+        &s.execute("insert.connector", json!({"type": "elbow", "start": {"id": b, "idx": 2}, "end": {"id": a, "idx": 0}})).unwrap(),
+        "connector",
+    );
+    let route_of = |s: &Session| {
+        let sh = sheet(s, 0);
+        sh.connector_route(sh.shapes.iter().find(|x| x.id == c).unwrap()).unwrap()
+    };
+    let r0 = route_of(&s);
+    let left0 = r0.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+    // Drag the upper box around in steps: bend count and loop side stay,
+    // and dragging back restores the original route exactly (hysteresis).
+    for at in ["D2", "E3", "D4", "C3", "C2"] {
+        s.execute("object.move", json!({"kind": "shape", "id": a, "at": at})).unwrap();
+        let r = route_of(&s);
+        assert_eq!(r.len(), r0.len(), "bend count changed moving to {at}: {r0:?} -> {r:?}");
+        assert!(r.iter().map(|p| p.0).fold(f32::INFINITY, f32::min) <= left0 + 0.01, "loop flipped moving to {at}: {r:?}");
+    }
+    assert_eq!(route_of(&s), r0, "route returns to the original after dragging back");
+    // Manual bends keep absolute positions when a glued shape moves.
+    s.execute("connector.setRoute", json!({"id": c, "waypoints": [[60.0, 320.0], [60.0, 40.0]]})).unwrap();
+    let before = route_of(&s);
+    s.execute("object.move", json!({"kind": "shape", "id": b, "at": "E10"})).unwrap();
+    let sh = sheet(&s, 0);
+    let conn = sh.shapes.iter().find(|x| x.id == c).unwrap();
+    assert_eq!(conn.format.connector.as_ref().unwrap().waypoints, vec![(60.0, 320.0), (60.0, 40.0)], "manual bends stay put");
+    let after = route_of(&s);
+    assert_eq!(after.len(), before.len(), "no kink appeared: {before:?} -> {after:?}");
+    assert!(after.iter().any(|p| (p.0 - 60.0).abs() < 0.01), "manual segment kept: {after:?}");
+    // Moving both shapes together carries the route along.
+    s.execute("connector.setRoute", json!({"id": c, "reset": true})).unwrap();
+    let r1 = route_of(&s);
+    s.execute("object.move", json!({"objects": [{"kind": "shape", "id": a, "at": "E2"}, {"kind": "shape", "id": b, "at": "G10"}]})).unwrap();
+    let r2 = route_of(&s);
+    assert_eq!(r2.len(), r1.len(), "group move keeps topology: {r1:?} -> {r2:?}");
+}
