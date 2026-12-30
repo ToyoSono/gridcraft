@@ -348,13 +348,36 @@ fn connector_tool_drags_between_snap_points_and_follows_shape_move() {
     };
     assert_eq!(start.map(|g| (g.id, g.idx)), Some((a, 2)), "glued to process bottom site");
     assert_eq!(end.map(|g| (g.id, g.idx)), Some((b, 0)), "glued to decision top site");
-    // Dragging the decision shape moves the glued endpoint with it.
+    // Dragging the decision shape moves the glued endpoint with it, and
+    // the route keeps its topology (same bend count, no new kinks).
+    let bends_before = {
+        let sh = h.state().session.doc().unwrap().wb.active().unwrap();
+        sh.connector_route(sh.shapes.iter().find(|s| s.id == conn_id).unwrap()).unwrap().len()
+    };
     let c = rect(&h, b).center();
     drag(&mut h, c, c + vec2(90.0, 0.0));
     h.run_steps(2);
     let sh = h.state().session.doc().unwrap().wb.active().unwrap();
     let conn = sh.shapes.iter().find(|s| s.id == conn_id).unwrap();
     assert_eq!(sh.connector_endpoints(conn).unwrap().1, sh.site_pos(b, 0).unwrap());
+    // The boxes start aligned (straight route), so the first sideways
+    // drag necessarily creates the crank; further dragging must not add
+    // or remove bends.
+    let bends_after = sh.connector_route(conn).unwrap().len();
+    assert!(bends_after >= bends_before, "crank created: {bends_before} -> {bends_after}");
+    let c = rect(&h, b).center();
+    drag(&mut h, c, c + vec2(40.0, 25.0));
+    h.run_steps(2);
+    let sh = h.state().session.doc().unwrap().wb.active().unwrap();
+    let conn = sh.shapes.iter().find(|s| s.id == conn_id).unwrap();
+    assert_eq!(sh.connector_route(conn).unwrap().len(), bends_after, "route topology stable across further dragging");
+    // Dragging back to alignment straightens it again.
+    let c = rect(&h, b).center();
+    drag(&mut h, c, c - vec2(130.0, 25.0));
+    h.run_steps(2);
+    let sh = h.state().session.doc().unwrap().wb.active().unwrap();
+    let conn = sh.shapes.iter().find(|s| s.id == conn_id).unwrap();
+    assert_eq!(sh.connector_route(conn).unwrap().len(), bends_before);
 }
 
 #[test]

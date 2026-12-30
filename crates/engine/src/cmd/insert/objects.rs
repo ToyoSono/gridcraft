@@ -359,6 +359,8 @@ pub(super) fn connector_set_end(s: &mut Session, p: &Json) -> Result<Json> {
                 // manual bends belonged to the old attachment.
                 c.waypoints.clear();
                 c.bend = None;
+                c.route.clear();
+                c.route_box = None;
             }
             if let Some(b) = bend {
                 c.bend = b;
@@ -395,6 +397,8 @@ pub(super) fn connector_set_route(s: &mut Session, p: &Json) -> Result<Json> {
         if let Some(c) = &mut shape.format.connector {
             c.waypoints = waypoints;
             c.bend = None;
+            c.route.clear();
+            c.route_box = None;
         }
         sh.sync_connectors();
         Ok(json!({"connector": id}))
@@ -1131,8 +1135,9 @@ pub(super) fn delete_object(s: &mut Session, p: &Json) -> Result<Json> {
 /// After `object.move`/`object.format` changed anchors: carry each moved
 /// connector's stored points with it. A free end moves with the connector; a
 /// glued end moves only when its shape is in the moved set (otherwise the
-/// endpoint stays glued and the route stretches). Waypoints take the
-/// weighted share, matching `sync_connectors`.
+/// endpoint stays glued and the route stretches). Bends keep their absolute
+/// positions unless both ends move together, when the whole route travels;
+/// `sync_connectors` then adapts the old topology to the moved endpoints.
 type AnchorBoxes = Vec<(u32, (f32, f32, f32, f32))>;
 
 fn transform_moved_connectors(sh: &mut crate::model::Sheet, moved: &[u32], before: &AnchorBoxes) {
@@ -1149,13 +1154,22 @@ fn transform_moved_connectors(sh: &mut crate::model::Sheet, moved: &[u32], befor
         let start_moves = c.start.is_none_or(|g| moved.contains(&g.id));
         let end_moves = c.end.is_none_or(|g| moved.contains(&g.id));
         let scale_pt = |q: (f32, f32)| (old.0 + (q.0 - old.0) * sx, old.1 + (q.1 - old.1) * sy);
-        let n = c.waypoints.len();
-        for (i, q) in c.waypoints.iter_mut().enumerate() {
-            *q = scale_pt(*q);
-            let t = (i + 1) as f32 / (n + 1) as f32;
-            let (ws, we) = (if start_moves { 1.0 - t } else { 0.0 }, if end_moves { t } else { 0.0 });
-            q.0 += dx * (ws + we);
-            q.1 += dy * (ws + we);
+        // Both ends travelling together carries the bends and the stored
+        // route; a resize scales them; otherwise bends stay absolute and
+        // only the segment next to the moved end stretches in sync.
+        let carry = start_moves && end_moves;
+        for q in c.waypoints.iter_mut().chain(c.route.iter_mut()) {
+            if sx != 1.0 || sy != 1.0 {
+                *q = scale_pt(*q);
+            }
+            if carry {
+                q.0 += dx;
+                q.1 += dy;
+            }
+        }
+        if carry && let Some(rb) = &mut c.route_box {
+            rb.0 += dx;
+            rb.1 += dy;
         }
         if c.start.is_none()
             && let Some(q) = &mut c.start_pt
@@ -1654,6 +1668,8 @@ pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
                     if reset_route && let Some(c) = &mut sp.format.connector {
                         c.waypoints.clear();
                         c.bend = None;
+                        c.route.clear();
+                        c.route_box = None;
                     }
                 }
                 ObjKind::Image => {
@@ -1710,6 +1726,10 @@ fn apply_preset_connector_format(
     if conn_type.is_some() || head_start.is_some() || head_end.is_some() {
         let c = sp.format.connector.get_or_insert_with(Default::default);
         if let Some(t) = conn_type {
+            if c.kind != t {
+                c.route.clear();
+                c.route_box = None;
+            }
             c.kind = t;
         }
         if let Some(h) = head_start {

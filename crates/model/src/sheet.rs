@@ -509,14 +509,29 @@ impl Sheet {
         let a = sh.rotation.to_radians();
         (d.0 * a.cos() - d.1 * a.sin(), d.0 * a.sin() + d.1 * a.cos())
     }
-    /// The route a connector draws now, in sheet points: side-aware automatic
-    /// routing, or through its manual waypoints. `None` if not a connector.
+    /// The route a connector draws now, in sheet points. The last synced
+    /// route is authoritative: while the endpoints have not moved it is
+    /// returned as-is, and when a glued shape has moved (drag preview,
+    /// before `sync_connectors`) the old topology is adapted to the new
+    /// endpoints instead of re-routing from scratch, so bends do not
+    /// appear, disappear or flip side mid-drag. Only a topology that is
+    /// no longer geometrically valid falls back to a fresh route.
+    /// `None` if not a connector.
     pub fn connector_route(&self, shape: &crate::features::Shape) -> Option<Vec<(f32, f32)>> {
         let c = shape.format.connector.as_ref()?;
         let (s, e) = self.connector_endpoints(shape)?;
         let sd = c.start.map_or((0.0, 0.0), |g| self.site_dir(g.id, g.idx));
         let ed = c.end.map_or((0.0, 0.0), |g| self.site_dir(g.id, g.idx));
         let bounds = [c.start.and_then(|g| self.shape_box(g.id)), c.end.and_then(|g| self.shape_box(g.id))];
+        if c.kind == crate::preset::ConnectorKind::Elbow && c.route.len() >= 2 {
+            let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
+            if near(c.route[0], s) && c.route.last().is_some_and(|last| near(*last, e)) {
+                return Some(c.route.clone());
+            }
+            if let Some(r) = crate::preset::adapt_elbow_route(&c.route, s, e, sd, ed, &bounds, !c.waypoints.is_empty()) {
+                return Some(r);
+            }
+        }
         Some(crate::preset::connector_route_full(crate::preset::RouteSpec {
             kind: c.kind,
             s,
@@ -530,8 +545,12 @@ impl Sheet {
     }
     /// Re-anchors every connector to its route's bounding box and detaches
     /// glue whose shape is gone (the endpoint stays where it last was).
-    /// Manual waypoints shift gradually with the glued endpoints, so moving
-    /// one shape stretches the route and moving both carries it along.
+    /// Route topology is stable across shape moves: interior bends keep
+    /// their absolute positions and only the segments next to a moved
+    /// endpoint stretch (manual waypoints likewise stay put, nudged out
+    /// only if a moved shape covers them); moving both glued shapes by
+    /// the same amount carries the whole route along. A fresh automatic
+    /// route is searched only when the old topology is no longer valid.
     /// Call after objects move, resize or are deleted.
     pub fn sync_connectors(&mut self) {
         struct Update {
@@ -554,30 +573,65 @@ impl Sheet {
             // How far each glued endpoint moved since the last sync.
             let ds = if c.start.is_some() && start_ok { c.start_pt.map_or((0.0, 0.0), |o| (s.0 - o.0, s.1 - o.1)) } else { (0.0, 0.0) };
             let de = if c.end.is_some() && end_ok { c.end_pt.map_or((0.0, 0.0), |o| (e.0 - o.0, e.1 - o.1)) } else { (0.0, 0.0) };
-            let n = c.waypoints.len();
-            let waypoints: Vec<(f32, f32)> = c
-                .waypoints
-                .iter()
-                .enumerate()
-                .map(|(i, q)| {
-                    let t = (i + 1) as f32 / (n + 1) as f32;
-                    (q.0 + ds.0 * (1.0 - t) + de.0 * t, q.1 + ds.1 * (1.0 - t) + de.1 * t)
-                })
-                .collect();
             let sd = c.start.filter(|_| start_ok).map_or((0.0, 0.0), |g| self.site_dir(g.id, g.idx));
             let ed = c.end.filter(|_| end_ok).map_or((0.0, 0.0), |g| self.site_dir(g.id, g.idx));
             let bounds =
                 [c.start.filter(|_| start_ok).and_then(|g| self.shape_box(g.id)), c.end.filter(|_| end_ok).and_then(|g| self.shape_box(g.id))];
-            let route = crate::preset::connector_route_full(crate::preset::RouteSpec {
-                kind: c.kind,
-                s,
-                e,
-                sd,
-                ed,
-                bend: c.bend,
-                waypoints: &waypoints,
-                bounds,
-            });
+            // Both glued ends moved by the same amount: the whole route
+            // (and its manual bends) travels with the shapes. Otherwise
+            // bends keep their absolute positions.
+            let carry = if c.start.is_some() && c.end.is_some() && start_ok && end_ok && (ds.0 - de.0).abs() < 0.01 && (ds.1 - de.1).abs() < 0.01 {
+                ds
+            } else {
+                (0.0, 0.0)
+            };
+            let mut waypoints: Vec<(f32, f32)> = c.waypoints.iter().map(|q| (q.0 + carry.0, q.1 + carry.1)).collect();
+            if c.kind == crate::preset::ConnectorKind::Curved {
+                // Manual curve bends stay absolute, pushed minimally out
+                // of a shape that now covers them.
+                for q in &mut waypoints {
+                    for bx in bounds.iter().flatten() {
+                        if q.0 > bx.0 && q.0 < bx.0 + bx.2 && q.1 > bx.1 && q.1 < bx.1 + bx.3 {
+                            let pushes =
+                                [(bx.0 - 6.0 - q.0, 0.0), (bx.0 + bx.2 + 6.0 - q.0, 0.0), (0.0, bx.1 - 6.0 - q.1), (0.0, bx.1 + bx.3 + 6.0 - q.1)];
+                            let (dx, dy) =
+                                pushes.into_iter().min_by(|a, b| (a.0.abs() + a.1.abs()).total_cmp(&(b.0.abs() + b.1.abs()))).unwrap_or((0.0, 0.0));
+                            q.0 += dx;
+                            q.1 += dy;
+                        }
+                    }
+                }
+            }
+            let prev_route: Vec<(f32, f32)> = c.route.iter().map(|q| (q.0 + carry.0, q.1 + carry.1)).collect();
+            let adapted = if c.kind == crate::preset::ConnectorKind::Elbow && prev_route.len() >= 2 {
+                crate::preset::adapt_elbow_route(&prev_route, s, e, sd, ed, &bounds, !waypoints.is_empty())
+            } else {
+                None
+            };
+            let route = match adapted {
+                Some(r) => {
+                    // Keep manual waypoints in step with any bend the
+                    // adaptation slid or nudged, matched by position.
+                    if r.len() == prev_route.len() {
+                        for q in &mut waypoints {
+                            if let Some(i) = prev_route.iter().position(|p| (p.0 - q.0).abs() < 0.01 && (p.1 - q.1).abs() < 0.01) {
+                                *q = r[i];
+                            }
+                        }
+                    }
+                    r
+                }
+                None => crate::preset::connector_route_full(crate::preset::RouteSpec {
+                    kind: c.kind,
+                    s,
+                    e,
+                    sd,
+                    ed,
+                    bend: c.bend,
+                    waypoints: &waypoints,
+                    bounds,
+                }),
+            };
             let min_x = route.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
             let min_y = route.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
             let max_x = route.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
