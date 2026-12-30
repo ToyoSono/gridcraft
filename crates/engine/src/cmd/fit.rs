@@ -625,10 +625,14 @@ fn levenberg_marquardt(model: &Model, xs: &[f64], ys: &[f64], ws: &[f64], params
             }
         }
         // Projected gradient: a component pushing a parameter out through its bound does
-        // not count against optimality there.
-        let projected_small = jtr.iter().zip(&p).zip(params).all(|((g, v), q)| {
+        // not count against optimality there. The tolerance scales with the Jacobian
+        // column and the residual size: an absolute 1e-10 is below the finite-difference
+        // Jacobian's own error on ordinary data, so a fit that had plainly converged
+        // (a linear fit at R² = 0.978) still reported "no (iteration limit)".
+        let projected_small = jtr.iter().enumerate().zip(&p).zip(params).all(|(((i, g), v), q)| {
             let blocked = (q.min.is_some_and(|lo| *v <= lo) && *g > 0.0) || (q.max.is_some_and(|hi| *v >= hi) && *g < 0.0);
-            blocked || g.abs() <= 1e-10 * (1.0 + cur.sqrt())
+            let scale = jtj.get(i).and_then(|r| r.get(i)).copied().unwrap_or(0.0).sqrt() * (1.0 + cur.sqrt());
+            blocked || g.abs() <= 1e-8 * scale.max(1e-12)
         });
         if projected_small {
             converged = true;
@@ -654,13 +658,14 @@ fn levenberg_marquardt(model: &Model, xs: &[f64], ys: &[f64], ws: &[f64], params
                 Some(rt) if cost(&rt) < cur => {
                     let new = cost(&rt);
                     let rel = (cur - new) / cur.max(1e-300);
+                    let step_rel = trial.iter().zip(&p).map(|(t, v)| (t - v).abs() / (1.0 + v.abs())).fold(0.0f64, f64::max);
                     p = trial;
                     r = rt;
                     cur = new;
                     lambda = (lambda / 10.0).max(1e-15);
                     accepted = true;
                     improved = true;
-                    if rel < 1e-14 || cur == 0.0 {
+                    if rel < 1e-12 || (rel < 1e-10 && step_rel < 1e-10) || cur == 0.0 {
                         converged = true;
                     }
                     break;
@@ -973,6 +978,21 @@ mod tests {
         for (g, want) in got.iter().zip([2.0, -3.0, 1.0]) {
             assert!((g - want).abs() < 1e-8, "{got:?}");
         }
+    }
+
+    #[test]
+    fn linear_fit_reports_converged() {
+        // Toyohide's Windows case: a good linear fit reported
+        // "Converged: no (iteration limit)".
+        let rows = vec![json!([1.0, 1.530623]), json!([2.0, 2.824058]), json!([2.5, 2.500648]), json!([5.0, 5.736413]), json!([7.0, 7.151631])];
+        let mut s = session(rows);
+        let r = s
+            .execute("data.curveFit", json!({"formula": "a*x+b", "parameters": "a=1, b=0", "xRange": "A1:A5", "yRange": "B1:B5", "at": "D1"}))
+            .unwrap();
+        assert_eq!(r["converged"], json!(true), "{r}");
+        assert!((r["parameters"][0]["value"].as_f64().unwrap() - 0.961335).abs() < 1e-5, "{r}");
+        assert!((r["parameters"][1]["value"].as_f64().unwrap() - 0.584003).abs() < 1e-5, "{r}");
+        assert!((r["rSquared"].as_f64().unwrap() - 0.978666).abs() < 1e-5, "{r}");
     }
 
     #[test]

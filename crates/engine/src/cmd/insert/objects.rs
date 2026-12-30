@@ -211,6 +211,20 @@ fn glue_param(p: &Json, key: &str) -> Option<Option<gridcraft_model::Glue>> {
     }
 }
 
+/// `waypoints: [[x, y], …]` in sheet points, at most 64 bends.
+fn waypoints_param(p: &Json) -> Option<Vec<(f32, f32)>> {
+    let list = p.get("waypoints")?.as_array()?;
+    if list.len() > 64 {
+        return None;
+    }
+    list.iter()
+        .map(|v| {
+            let a = v.as_array()?;
+            Some((a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32))
+        })
+        .collect()
+}
+
 /// `insert.connector`: a straight/elbow/curved connector between sheet points
 /// `x1,y1` and `x2,y2` (points), optionally glued (`start`/`end`: `{id, idx}`
 /// or null). Glued ends take their position from the shape.
@@ -269,6 +283,10 @@ pub(super) fn insert_connector(s: &mut Session, p: &Json) -> Result<Json> {
                 head_start: head("headStart", ArrowHead::None)?,
                 head_end: head("headEnd", ArrowHead::Arrow)?,
                 bend: f64_param(p, "bend").map(|v| v as f32),
+                waypoints: waypoints_param(p).unwrap_or_default(),
+                start_pt: Some(p1),
+                end_pt: Some(p2),
+                ..Default::default()
             }),
             dash: str_param(p, "dash").unwrap_or("").into(),
             ..Default::default()
@@ -337,10 +355,46 @@ pub(super) fn connector_set_end(s: &mut Session, p: &Json) -> Result<Json> {
                 } else {
                     c.end = g;
                 }
+                // Reattaching or detaching returns to the automatic route;
+                // manual bends belonged to the old attachment.
+                c.waypoints.clear();
+                c.bend = None;
             }
             if let Some(b) = bend {
                 c.bend = b;
             }
+            c.start_pt = Some(ns);
+            c.end_pt = Some(ne);
+        }
+        sh.sync_connectors();
+        Ok(json!({"connector": id}))
+    })
+}
+
+/// `connector.setRoute`: set manual bends (`waypoints: [[x, y], …]` in sheet
+/// points), or `reset: true` to return to the automatic side-aware route.
+pub(super) fn connector_set_route(s: &mut Session, p: &Json) -> Result<Json> {
+    let id = u32_param(p, "id").ok_or_else(|| bad("connector.setRoute", "missing `id`"))?;
+    let reset = p.get("reset").and_then(Json::as_bool).unwrap_or(false);
+    let waypoints = if reset { Some(Vec::new()) } else { waypoints_param(p) };
+    let Some(waypoints) = waypoints else {
+        return Err(bad("connector.setRoute", "`waypoints` must be [[x, y], …] with at most 64 bends, or `reset: true`"));
+    };
+    let d = s.doc()?;
+    let sheet = d.wb.active_sheet();
+    let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
+    if sh.is_protected() {
+        return Err(EngineError::Other(PROTECTED.into()));
+    }
+    if !sh.shapes.iter().any(|x| x.id == id && x.is_connector()) {
+        return Err(bad("connector.setRoute", "no such connector"));
+    }
+    edit(s, |cx| {
+        let sh = cx.sheet_mut(sheet)?;
+        let shape = sh.shapes.iter_mut().find(|x| x.id == id).ok_or_else(|| bad("connector.setRoute", "no such connector"))?;
+        if let Some(c) = &mut shape.format.connector {
+            c.waypoints = waypoints;
+            c.bend = None;
         }
         sh.sync_connectors();
         Ok(json!({"connector": id}))
@@ -709,6 +763,7 @@ fn insert_copies(
             if let CopiedObject::Shape(shape) = copy
                 && let Some(c) = &mut shape.format.connector
             {
+                c.shift(dx, dy);
                 for end in [&mut c.start, &mut c.end] {
                     if let Some(g) = end {
                         match id_map.iter().find(|(old, _)| *old == g.id) {
@@ -1073,6 +1128,58 @@ pub(super) fn delete_object(s: &mut Session, p: &Json) -> Result<Json> {
     })
 }
 
+/// After `object.move`/`object.format` changed anchors: carry each moved
+/// connector's stored points with it. A free end moves with the connector; a
+/// glued end moves only when its shape is in the moved set (otherwise the
+/// endpoint stays glued and the route stretches). Waypoints take the
+/// weighted share, matching `sync_connectors`.
+type AnchorBoxes = Vec<(u32, (f32, f32, f32, f32))>;
+
+fn transform_moved_connectors(sh: &mut crate::model::Sheet, moved: &[u32], before: &AnchorBoxes) {
+    for (id, old) in before {
+        let Some(shape) = sh.shapes.iter().find(|x| x.id == *id && x.is_connector()) else { continue };
+        let new = sh.anchor_box(&shape.anchor);
+        let (dx, dy) = (new.0 - old.0, new.1 - old.1);
+        let (sx, sy) = (if old.2.abs() > 0.001 { new.2 / old.2 } else { 1.0 }, if old.3.abs() > 0.001 { new.3 / old.3 } else { 1.0 });
+        if dx == 0.0 && dy == 0.0 && sx == 1.0 && sy == 1.0 {
+            continue;
+        }
+        let Some(shape) = sh.shapes.iter_mut().find(|x| x.id == *id) else { continue };
+        let Some(c) = &mut shape.format.connector else { continue };
+        let start_moves = c.start.is_none_or(|g| moved.contains(&g.id));
+        let end_moves = c.end.is_none_or(|g| moved.contains(&g.id));
+        let scale_pt = |q: (f32, f32)| (old.0 + (q.0 - old.0) * sx, old.1 + (q.1 - old.1) * sy);
+        let n = c.waypoints.len();
+        for (i, q) in c.waypoints.iter_mut().enumerate() {
+            *q = scale_pt(*q);
+            let t = (i + 1) as f32 / (n + 1) as f32;
+            let (ws, we) = (if start_moves { 1.0 - t } else { 0.0 }, if end_moves { t } else { 0.0 });
+            q.0 += dx * (ws + we);
+            q.1 += dy * (ws + we);
+        }
+        if c.start.is_none()
+            && let Some(q) = &mut c.start_pt
+        {
+            *q = scale_pt(*q);
+            q.0 += dx;
+            q.1 += dy;
+        } else if start_moves && let Some(q) = &mut c.start_pt {
+            q.0 += dx;
+            q.1 += dy;
+        }
+        if c.end.is_none()
+            && let Some(q) = &mut c.end_pt
+        {
+            *q = scale_pt(*q);
+            q.0 += dx;
+            q.1 += dy;
+        } else if end_moves && let Some(q) = &mut c.end_pt {
+            q.0 += dx;
+            q.1 += dy;
+        }
+    }
+}
+
 /// One entry of a multiple `object.move`: the object and the anchor parts it names.
 type ObjectMove = (ObjRef, Option<CellRef>, Option<f64>, Option<f64>);
 
@@ -1121,6 +1228,10 @@ pub(super) fn move_object(s: &mut Session, p: &Json) -> Result<Json> {
         }
         return edit(s, |cx| {
             let sh = cx.sheet_mut(sheet)?;
+            let before: AnchorBoxes = moves
+                .iter()
+                .filter_map(|(o, ..)| sh.shapes.iter().find(|x| x.id == o.id && x.is_connector()).map(|x| (x.id, sh.anchor_box(&x.anchor))))
+                .collect();
             for (o, at, dx, dy) in &moves {
                 let Some(a) = sh.object_anchor_mut(*o) else { return Err(bad("object.move", "no such object")) };
                 if let Some(at) = at {
@@ -1133,6 +1244,8 @@ pub(super) fn move_object(s: &mut Session, p: &Json) -> Result<Json> {
                     a.dy = v.clamp(-MAX_OBJECT_OFFSET, MAX_OBJECT_OFFSET) as f32;
                 }
             }
+            let moved: Vec<u32> = moves.iter().map(|m| m.0.id).collect();
+            transform_moved_connectors(sh, &moved, &before);
             sh.sync_connectors();
             Ok(Json::Null)
         });
@@ -1150,6 +1263,10 @@ pub(super) fn move_object(s: &mut Session, p: &Json) -> Result<Json> {
         }
     }
     edit(s, |cx| {
+        let before: AnchorBoxes = {
+            let sh = cx.sheet_mut(sheet)?;
+            sh.shapes.iter().find(|x| x.id == o.id && x.is_connector()).map(|x| vec![(x.id, sh.anchor_box(&x.anchor))]).unwrap_or_default()
+        };
         let Some(a) = cx.sheet_mut(sheet)?.object_anchor_mut(o) else { return Err(bad("object.move", "no such object")) };
         if let Some(at) = at {
             a.cell = at;
@@ -1171,6 +1288,7 @@ pub(super) fn move_object(s: &mut Session, p: &Json) -> Result<Json> {
         {
             shape.rotation = r.rem_euclid(360.0) as f32;
         }
+        transform_moved_connectors(cx.sheet_mut(sheet)?, &[o.id], &before);
         cx.sheet_mut(sheet)?.sync_connectors();
         Ok(Json::Null)
     })
@@ -1318,6 +1436,7 @@ pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
         _ => return Err(bad("object.format", "`textAnchor` must be top, middle, bottom or null")),
     };
     let reset_size = bool_param(p, "resetSize").unwrap_or(false);
+    let reset_route = bool_param(p, "resetRoute").unwrap_or(false);
     let preset = match str_param(p, "preset") {
         None if p.get("preset").is_none() => None,
         Some(name) if gridcraft_model::preset::preset_subpaths(name, &[]).is_some() => Some(name.to_string()),
@@ -1371,7 +1490,8 @@ pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
         || head_start.is_some()
         || head_end.is_some()
         || dash.is_some()
-        || reset_size;
+        || reset_size
+        || reset_route;
     if !any {
         return Err(bad("object.format", "name at least one property to change"));
     }
@@ -1398,6 +1518,9 @@ pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
                     return Err(bad("object.format", "`alt` and `resetSize` apply to pictures, not shapes"));
                 }
                 let kind = sh.shapes.iter().find(|v| v.id == o.id).map(|v| v.kind);
+                if reset_route && !sh.shapes.iter().any(|v| v.id == o.id && v.is_connector()) {
+                    return Err(bad("object.format", "`resetRoute` applies to connectors"));
+                }
                 if rotation.is_some() && kind == Some(ShapeKind::Ink) {
                     return Err(bad("object.format", "ink cannot be rotated"));
                 }
@@ -1443,6 +1566,10 @@ pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
     };
     edit(s, |cx| {
         let sh = cx.sheet_mut(sheet)?;
+        let before: AnchorBoxes = refs
+            .iter()
+            .filter_map(|o| sh.shapes.iter().find(|x| x.id == o.id && x.is_connector()).map(|x| (x.id, sh.anchor_box(&x.anchor))))
+            .collect();
         // Positions first, while the sheet geometry the anchors were read with still holds.
         let mut anchors: Vec<(ObjRef, Anchor)> = Vec::with_capacity(refs.len());
         for o in &refs {
@@ -1465,6 +1592,8 @@ pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
                 *slot = a;
             }
         }
+        let moved: Vec<u32> = refs.iter().map(|o| o.id).collect();
+        transform_moved_connectors(sh, &moved, &before);
         for o in &refs {
             match o.kind {
                 ObjKind::Shape => {
@@ -1522,6 +1651,10 @@ pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
                         sp.format.anchor = v;
                     }
                     apply_preset_connector_format(sp, &preset, &dash, conn_type, head_start, head_end);
+                    if reset_route && let Some(c) = &mut sp.format.connector {
+                        c.waypoints.clear();
+                        c.bend = None;
+                    }
                 }
                 ObjKind::Image => {
                     let Some(im) = sh.images.iter_mut().find(|v| v.id == o.id) else { continue };

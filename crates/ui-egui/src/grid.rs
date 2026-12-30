@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use egui::{Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use egui::{Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use gridcraft_engine::cf::{CfCache, CfLook};
 use gridcraft_engine::core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, col_to_letters};
 use gridcraft_engine::model::{BorderLine, BorderStyle, Color, HAlign, LineIndex, PatternType, Sheet, Style, Underline, VAlign, Workbook};
@@ -198,6 +198,9 @@ pub enum Drag {
         /// This drag has made its undo step; later frames merge into it, and never into the
         /// step of an earlier drag.
         stepped: bool,
+        /// Pointer movement already sent, so a connector (whose anchor is its
+        /// route box and resets each frame) can be sent incrementally.
+        last_d: Vec2,
     },
     /// Turning a shape about the centre of `rect` (its screen rect as the drag began).
     Rotate {
@@ -220,9 +223,19 @@ pub enum Drag {
         start: bool,
         stepped: bool,
     },
-    /// Dragging an elbow connector's middle segment.
-    ConnectorBend {
+    /// Dragging one segment of an elbow connector (draw.io style): the
+    /// segment moves perpendicular, creating or adjusting bends.
+    ConnectorSegment {
         id: u32,
+        segment: usize,
+        orig_route: Vec<(f32, f32)>,
+        stepped: bool,
+    },
+    /// Dragging one bend point of a connector.
+    ConnectorWaypoint {
+        id: u32,
+        index: usize,
+        orig_route: Vec<(f32, f32)>,
         stepped: bool,
     },
 }

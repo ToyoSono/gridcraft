@@ -280,10 +280,8 @@ fn draw_shape(pg: &mut Page, wb: &Workbook, shp: &gridcraft_model::Shape, b: &Bl
     if let Some(c) = &shp.format.connector {
         if !shp.format.no_line {
             let col = line.map(|l| l.0).or(fill).unwrap_or([0, 0, 0]);
-            let (s, e) = c.free_endpoints((x, y, w, h));
-            let sd = c.start.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx));
-            let ed = c.end.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx));
-            let route = gridcraft_model::preset::connector_route(c.kind, s, e, sd, ed, c.bend);
+            let route = c.local_route((x, y, w, h));
+            let (s, e) = (route.first().copied().unwrap_or((x, y)), route.last().copied().unwrap_or((x + w, y + h)));
             for seg in route.windows(2) {
                 pg.stroke_line(seg[0].0, seg[0].1, seg[1].0, seg[1].1, line_width.unwrap_or(b.k).max(0.3), col);
             }

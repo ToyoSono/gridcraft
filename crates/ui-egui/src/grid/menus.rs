@@ -482,6 +482,11 @@ pub(super) fn object_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
                 if holds_text {
                     items.extend([("-", ""), ("Edit Text", "ui:editShapeText")]);
                 }
+                let is_connector =
+                    app.session.active().and_then(|d| d.wb.active()).is_some_and(|sh| sh.shapes.iter().any(|s| s.id == id && s.is_connector()));
+                if is_connector {
+                    items.extend([("-", ""), ("Reset Route", "ui:resetRoute")]);
+                }
                 items.extend([("-", ""), ("Format Shape…", "ui:formatObject")]);
             }
             if kind == "image" {
@@ -502,6 +507,9 @@ pub(super) fn object_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
                             app.grid.pane = Some("formatObject".into());
                         }
                         "ui:editText" => app.open_dialog("formatControl", json!({"id": id, "textOnly": true})),
+                        "ui:resetRoute" => {
+                            let _ = app.run("connector.setRoute", json!({"id": id, "reset": true}));
+                        }
                         "ui:editShapeText" => {
                             app.begin_shape_text_edit(id, None);
                         }

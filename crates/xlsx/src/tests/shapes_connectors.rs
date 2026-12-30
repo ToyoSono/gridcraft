@@ -38,6 +38,7 @@ fn preset_shapes_and_glued_elbow_connector_round_trip() {
         head_start: ArrowHead::None,
         head_end: ArrowHead::Triangle,
         bend: None,
+        ..Default::default()
     });
     conn.format.dash = "dash".into();
     sh.shapes.push(conn);
@@ -76,4 +77,72 @@ fn preset_shapes_and_glued_elbow_connector_round_trip() {
     let (p1, p2) = sh.connector_endpoints(conn).unwrap();
     assert_eq!(p1, sh.site_pos(5, 2).unwrap());
     assert_eq!(p2, sh.site_pos(6, 0).unwrap());
+}
+
+#[test]
+fn loop_around_and_manual_bends_round_trip_as_bent_connector5() {
+    let mut wb = Workbook::new();
+    let sh = std::sync::Arc::make_mut(&mut wb.sheets[0]);
+    sh.shapes.push(shape(5, "rect", "C2", "Upper"));
+    sh.shapes.push(shape(6, "rect", "E10", "Lower"));
+    let mut loop_conn = shape(8, "", "C4", "");
+    loop_conn.kind = ShapeKind::Connector;
+    loop_conn.format.connector = Some(Connector {
+        kind: ConnectorKind::Elbow,
+        start: Some(Glue { id: 6, idx: 2 }),
+        end: Some(Glue { id: 5, idx: 0 }),
+        head_end: ArrowHead::Arrow,
+        ..Default::default()
+    });
+    sh.shapes.push(loop_conn);
+    let mut manual = shape(9, "", "C4", "");
+    manual.kind = ShapeKind::Connector;
+    manual.format.connector = Some(Connector {
+        kind: ConnectorKind::Elbow,
+        start: Some(Glue { id: 5, idx: 2 }),
+        end: Some(Glue { id: 6, idx: 0 }),
+        head_end: ArrowHead::Arrow,
+        waypoints: vec![(188.0, 150.0), (316.0, 150.0)],
+        ..Default::default()
+    });
+    sh.shapes.push(manual);
+    sh.sync_connectors();
+    let route = sh.connector_route(&sh.shapes[2]).unwrap();
+    assert!(route.len() >= 5, "auto route goes around: {route:?}");
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    let mut drawing = String::new();
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).unwrap();
+        if f.name().is_ok_and(|n| n.contains("drawings/drawing")) {
+            use std::io::Read as _;
+            f.read_to_string(&mut drawing).unwrap();
+        }
+    }
+    assert!(drawing.contains("bentConnector5"), "{drawing}");
+    assert!(drawing.contains("adj3"), "{drawing}");
+
+    let (wb2, _) = read_xlsx(&bytes).unwrap();
+    let sh = &wb2.sheets[0];
+    let conns: Vec<&Shape> = sh.shapes.iter().filter(|s| s.is_connector()).collect();
+    assert_eq!(conns.len(), 2);
+    for conn in &conns {
+        let c = conn.format.connector.as_ref().unwrap();
+        assert!(c.start.is_some() && c.end.is_some(), "glue preserved: {c:?}");
+        let route = sh.connector_route(conn).unwrap();
+        for w in route.windows(2) {
+            assert!((w[0].0 - w[1].0).abs() < 0.01 || (w[0].1 - w[1].1).abs() < 0.01, "orthogonal: {route:?}");
+        }
+    }
+    let looped = conns.iter().find(|s| s.format.connector.as_ref().unwrap().start == Some(Glue { id: 6, idx: 2 })).unwrap();
+    let route = sh.connector_route(looped).unwrap();
+    assert!(route.len() >= 5, "loop survives round trip: {route:?}");
+    let manual = conns.iter().find(|s| s.format.connector.as_ref().unwrap().start == Some(Glue { id: 5, idx: 2 })).unwrap();
+    assert!(
+        !manual.format.connector.as_ref().unwrap().waypoints.is_empty(),
+        "manual bends preserved: {:?} route {:?}",
+        manual.format,
+        sh.connector_route(manual)
+    );
 }

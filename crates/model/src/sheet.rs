@@ -479,36 +479,134 @@ impl Sheet {
         let e = c.end.and_then(|g| self.site_pos(g.id, g.idx)).unwrap_or(fe);
         Some((s, e))
     }
-    /// Re-anchors every connector to its glued endpoints and detaches glue
-    /// whose shape is gone (the endpoint stays where it last was). Call after
-    /// objects move, resize or are deleted.
+    /// A glued shape's box in sheet points, expanded to its rotated corners.
+    pub fn shape_box(&self, shape_id: u32) -> Option<(f32, f32, f32, f32)> {
+        let sh = self.shapes.iter().find(|s| s.id == shape_id)?;
+        let (x, y, w, h) = self.anchor_box(&sh.anchor);
+        if sh.rotation == 0.0 {
+            return Some((x, y, w, h));
+        }
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        let a = sh.rotation.to_radians();
+        let mut pts = Vec::new();
+        for (px, py) in [(x, y), (x + w, y), (x + w, y + h), (x, y + h)] {
+            let (dx, dy) = (px - cx, py - cy);
+            pts.push((cx + dx * a.cos() - dy * a.sin(), cy + dx * a.sin() + dy * a.cos()));
+        }
+        let min_x = pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+        let min_y = pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+        let max_x = pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+        let max_y = pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+        Some((min_x, min_y, max_x - min_x, max_y - min_y))
+    }
+    /// Outward direction at a glued end, turned with its shape.
+    pub fn site_dir(&self, shape_id: u32, idx: u8) -> (f32, f32) {
+        let d = crate::preset::site_dir(idx);
+        let Some(sh) = self.shapes.iter().find(|s| s.id == shape_id) else { return d };
+        if sh.rotation == 0.0 {
+            return d;
+        }
+        let a = sh.rotation.to_radians();
+        (d.0 * a.cos() - d.1 * a.sin(), d.0 * a.sin() + d.1 * a.cos())
+    }
+    /// The route a connector draws now, in sheet points: side-aware automatic
+    /// routing, or through its manual waypoints. `None` if not a connector.
+    pub fn connector_route(&self, shape: &crate::features::Shape) -> Option<Vec<(f32, f32)>> {
+        let c = shape.format.connector.as_ref()?;
+        let (s, e) = self.connector_endpoints(shape)?;
+        let sd = c.start.map_or((0.0, 0.0), |g| self.site_dir(g.id, g.idx));
+        let ed = c.end.map_or((0.0, 0.0), |g| self.site_dir(g.id, g.idx));
+        let bounds = [c.start.and_then(|g| self.shape_box(g.id)), c.end.and_then(|g| self.shape_box(g.id))];
+        Some(crate::preset::connector_route_full(crate::preset::RouteSpec {
+            kind: c.kind,
+            s,
+            e,
+            sd,
+            ed,
+            bend: c.bend,
+            waypoints: &c.waypoints,
+            bounds,
+        }))
+    }
+    /// Re-anchors every connector to its route's bounding box and detaches
+    /// glue whose shape is gone (the endpoint stays where it last was).
+    /// Manual waypoints shift gradually with the glued endpoints, so moving
+    /// one shape stretches the route and moving both carries it along.
+    /// Call after objects move, resize or are deleted.
     pub fn sync_connectors(&mut self) {
-        let mut updates: Vec<(u32, Anchor, bool, bool, bool, bool)> = Vec::new();
+        struct Update {
+            id: u32,
+            anchor: Anchor,
+            start_ok: bool,
+            end_ok: bool,
+            s: (f32, f32),
+            e: (f32, f32),
+            route: Vec<(f32, f32)>,
+            route_box: (f32, f32, f32, f32),
+            waypoints: Vec<(f32, f32)>,
+        }
+        let mut updates: Vec<Update> = Vec::new();
         for sh in &self.shapes {
             let Some(c) = &sh.format.connector else { continue };
             let Some((s, e)) = self.connector_endpoints(sh) else { continue };
             let start_ok = c.start.is_none_or(|g| self.shapes.iter().any(|x| x.id == g.id));
             let end_ok = c.end.is_none_or(|g| self.shapes.iter().any(|x| x.id == g.id));
+            // How far each glued endpoint moved since the last sync.
+            let ds = if c.start.is_some() && start_ok { c.start_pt.map_or((0.0, 0.0), |o| (s.0 - o.0, s.1 - o.1)) } else { (0.0, 0.0) };
+            let de = if c.end.is_some() && end_ok { c.end_pt.map_or((0.0, 0.0), |o| (e.0 - o.0, e.1 - o.1)) } else { (0.0, 0.0) };
+            let n = c.waypoints.len();
+            let waypoints: Vec<(f32, f32)> = c
+                .waypoints
+                .iter()
+                .enumerate()
+                .map(|(i, q)| {
+                    let t = (i + 1) as f32 / (n + 1) as f32;
+                    (q.0 + ds.0 * (1.0 - t) + de.0 * t, q.1 + ds.1 * (1.0 - t) + de.1 * t)
+                })
+                .collect();
+            let sd = c.start.filter(|_| start_ok).map_or((0.0, 0.0), |g| self.site_dir(g.id, g.idx));
+            let ed = c.end.filter(|_| end_ok).map_or((0.0, 0.0), |g| self.site_dir(g.id, g.idx));
+            let bounds =
+                [c.start.filter(|_| start_ok).and_then(|g| self.shape_box(g.id)), c.end.filter(|_| end_ok).and_then(|g| self.shape_box(g.id))];
+            let route = crate::preset::connector_route_full(crate::preset::RouteSpec {
+                kind: c.kind,
+                s,
+                e,
+                sd,
+                ed,
+                bend: c.bend,
+                waypoints: &waypoints,
+                bounds,
+            });
+            let min_x = route.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+            let min_y = route.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+            let max_x = route.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+            let max_y = route.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+            let route_box = (min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0));
             let mut a = sh.anchor;
-            self.set_anchor_box(&mut a, (s.0.min(e.0), s.1.min(e.1), (e.0 - s.0).abs(), (e.1 - s.1).abs()));
-            updates.push((sh.id, a, start_ok, end_ok, e.0 < s.0, e.1 < s.1));
+            self.set_anchor_box(&mut a, route_box);
+            updates.push(Update { id: sh.id, anchor: a, start_ok, end_ok, s, e, route, route_box, waypoints });
         }
-        for (id, a, start_ok, end_ok, fh, fv) in updates {
-            let Some(sh) = self.shapes.iter_mut().find(|x| x.id == id) else { continue };
-            sh.anchor = a;
+        for u in updates {
+            let Some(sh) = self.shapes.iter_mut().find(|x| x.id == u.id) else { continue };
+            sh.anchor = u.anchor;
             if let Some(c) = &mut sh.format.connector {
-                if !start_ok {
+                if !u.start_ok {
                     c.start = None;
                 }
-                if !end_ok {
+                if !u.end_ok {
                     c.end = None;
                 }
-                c.flip_h = fh;
-                c.flip_v = fv;
+                c.flip_h = u.e.0 < u.s.0;
+                c.flip_v = u.e.1 < u.s.1;
+                c.start_pt = Some(u.s);
+                c.end_pt = Some(u.e);
+                c.waypoints = u.waypoints;
+                c.route = u.route;
+                c.route_box = Some(u.route_box);
             }
         }
     }
-
     /// Displayed value of a cell: its own value, or a spilled value.
     pub fn value(&self, c: CellRef) -> Value {
         match self.cells.get(c) {
