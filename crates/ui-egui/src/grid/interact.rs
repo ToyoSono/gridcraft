@@ -50,6 +50,146 @@ impl InteractionInput<'_> {
     }
 }
 
+/// Slicer tiles, floating-object selection/drag/resize, connector handles
+/// and the chart data outline: primary-button object interaction. Returns
+/// true when the press was consumed.
+fn handle_object_press(app: &mut SheetApp, input: &InteractionInput<'_>) -> bool {
+    let (geo, sh, wb, resp, pos, mods, primary_clicked) =
+        (input.geo, input.sheet, input.workbook, input.response, input.position, input.modifiers, input.primary_clicked);
+    let pointer_press = input.press_origin;
+    // A plain click on a slicer value tile toggles it (Ctrl/Cmd for multi-select); the clear
+    // button resets it. Runs before the generic object select/drag so tiles stay clickable, but
+    // only when the slicer is what the press lands on: a form control over a tile (Ctrl or
+    // Cmd+clicked, or clicked while selected, so `form_controls::interact` left the click) and a
+    // selected object's handle keep the generic path, which selects, moves or resizes them.
+    if primary_clicked
+        && !resp.drag_started()
+        && let Some(p) = pos
+        && object_under(app, geo, sh, p).is_some_and(|(o, _, handle)| o.kind == ObjKind::Slicer && handle.is_none())
+        && let Some((id, act)) = crate::chartview::slicer_click(geo, sh, wb, wb.active_sheet(), p)
+    {
+        // Shift+click picks the slicer into or out of the object selection instead of
+        // toggling its values.
+        if mods.shift {
+            app.toggle_object_selection(ObjRef::new(ObjKind::Slicer, id));
+            return true;
+        }
+        app.selected_objects = vec![ObjRef::new(ObjKind::Slicer, id)];
+        match act {
+            crate::chartview::SlicerAction::Toggle(value) => {
+                let _ = app.run("slicer.toggle", json!({"slicer": id, "value": value, "multi": mods.command || mods.ctrl}));
+            }
+            crate::chartview::SlicerAction::Clear => {
+                let _ = app.run("slicer.clear", json!({"slicer": id}));
+            }
+        }
+        return true;
+    }
+    // Objects (charts, pictures, shapes, slicers) take clicks first. Only the primary button moves
+    // them: a right-click that wobbles into a drag still opens the object's menu (#2067).
+    let primary_drag = resp.drag_started_by(egui::PointerButton::Primary);
+    if primary_clicked
+        && resp.double_clicked()
+        && let Some(p) = pos
+        && connector_waypoint_double_click(app, geo, sh, p)
+    {
+        return true;
+    }
+    if primary_drag || primary_clicked {
+        // A drag is recognised only after the pointer has moved, so grab the object where the press began.
+        let at = if primary_drag { pointer_press.map(|p| geo.mirror_pos(p)).or(pos) } else { pos };
+        if primary_drag
+            && let Some(p) = at
+            && connector_handle_press(app, geo, sh, p)
+        {
+            return true;
+        }
+        if primary_drag
+            && let Some(p) = at
+            && let Some((obj, rect)) = crate::chartview::selected_rotate(app, geo, sh, p)
+        {
+            app.grid.drag = Drag::Rotate { obj, rect, stepped: false };
+            return true;
+        }
+        // The selected object's handles reach a little outside it, so they win over hit-testing.
+        // Only they resize: a press anywhere on another object selects and moves it, as the
+        // hover cursor shows.
+        let under = at.and_then(|p| object_under(app, geo, sh, p));
+        let handle = under.and_then(|(.., h)| h);
+        if let Some(p) = at
+            && let Some((obj, _, _)) = under
+        {
+            if primary_clicked && !primary_drag {
+                // Shift+click adds the object to the selection or takes it out; a plain click
+                // selects it alone, collapsing a multiple selection it was part of.
+                if mods.shift && handle.is_none() {
+                    app.toggle_object_selection(obj);
+                    return true;
+                }
+                app.selected_objects = vec![obj];
+                if resp.double_clicked() && app.open_object(obj) != crate::objects::OpenAction::Select {
+                    return true;
+                }
+                return true;
+            }
+            // A drag keeps the selection it starts in: Shift+drag adds the grabbed object,
+            // and dragging one of several selected objects moves them all together.
+            if handle.is_none() {
+                if mods.shift {
+                    if !app.is_object_selected(obj) {
+                        app.selected_objects.push(obj);
+                    }
+                } else if !app.is_object_selected(obj) {
+                    app.selected_objects = vec![obj];
+                }
+            } else {
+                app.selected_objects = vec![obj];
+            }
+            if primary_drag && let Some(a) = sh.object_anchor(obj) {
+                let group = if handle.is_none() {
+                    app.selected_objects
+                        .iter()
+                        .filter(|o| **o != obj)
+                        .filter_map(|o| sh.object_anchor(*o).map(|ga| (*o, ga.cell, ga.dx, ga.dy)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                app.grid.drag = Drag::Object {
+                    obj,
+                    start: p,
+                    orig: (a.cell, a.dx, a.dy, a.width, a.height),
+                    group,
+                    handle,
+                    stepped: false,
+                    last_d: vec2(0.0, 0.0),
+                };
+                // The first recognised drag frame already holds movement away from the press.
+                if let Some(now) = pos {
+                    drag_object(app, geo, sh, now);
+                }
+            }
+            return true;
+        }
+        // A corner of the selected chart's values outline drags the block the chart plots
+        // (#4389); a click on it keeps the chart selected.
+        if let Some(p) = at
+            && app.editor.is_none()
+            && let Some((chart, orig, corner)) = crate::chartview::chart_data_handle(app, geo, sh, p)
+        {
+            if primary_drag {
+                app.grid.drag = Drag::ChartData { chart, orig, corner, to: None };
+                if let Some(now) = pos {
+                    drag_chart_data(app, geo, sh, now);
+                }
+            }
+            return true;
+        }
+        app.selected_objects.clear();
+    }
+    false
+}
+
 /// Handles pointer and keyboard interaction for the worksheet grid and its overlays.
 pub(super) fn interact(
     app: &mut SheetApp,
@@ -137,120 +277,8 @@ pub(super) fn interact(
     if handle_connector_tool(app, &input) {
         return;
     }
-    // A plain click on a slicer value tile toggles it (Ctrl/Cmd for multi-select); the clear
-    // button resets it. Runs before the generic object select/drag so tiles stay clickable, but
-    // only when the slicer is what the press lands on: a form control over a tile (Ctrl or
-    // Cmd+clicked, or clicked while selected, so `form_controls::interact` left the click) and a
-    // selected object's handle keep the generic path, which selects, moves or resizes them.
-    if primary_clicked
-        && !resp.drag_started()
-        && let Some(p) = pos
-        && object_under(app, geo, sh, p).is_some_and(|(o, _, handle)| o.kind == ObjKind::Slicer && handle.is_none())
-        && let Some((id, act)) = crate::chartview::slicer_click(geo, sh, wb, wb.active_sheet(), p)
-    {
-        // Shift+click picks the slicer into or out of the object selection instead of
-        // toggling its values.
-        if mods.shift {
-            app.toggle_object_selection(ObjRef::new(ObjKind::Slicer, id));
-            return;
-        }
-        app.selected_objects = vec![ObjRef::new(ObjKind::Slicer, id)];
-        match act {
-            crate::chartview::SlicerAction::Toggle(value) => {
-                let _ = app.run("slicer.toggle", json!({"slicer": id, "value": value, "multi": mods.command || mods.ctrl}));
-            }
-            crate::chartview::SlicerAction::Clear => {
-                let _ = app.run("slicer.clear", json!({"slicer": id}));
-            }
-        }
+    if handle_object_press(app, &input) {
         return;
-    }
-    // Objects (charts, pictures, shapes, slicers) take clicks first. Only the primary button moves
-    // them: a right-click that wobbles into a drag still opens the object's menu (#2067).
-    let primary_drag = resp.drag_started_by(egui::PointerButton::Primary);
-    if primary_drag || primary_clicked {
-        // A drag is recognised only after the pointer has moved, so grab the object where the press began.
-        let at = if primary_drag { pointer.press_origin().map(|p| geo.mirror_pos(p)).or(pos) } else { pos };
-        if primary_drag
-            && let Some(p) = at
-            && connector_handle_press(app, geo, sh, p)
-        {
-            return;
-        }
-        if primary_drag
-            && let Some(p) = at
-            && let Some((obj, rect)) = crate::chartview::selected_rotate(app, geo, sh, p)
-        {
-            app.grid.drag = Drag::Rotate { obj, rect, stepped: false };
-            return;
-        }
-        // The selected object's handles reach a little outside it, so they win over hit-testing.
-        // Only they resize: a press anywhere on another object selects and moves it, as the
-        // hover cursor shows.
-        let under = at.and_then(|p| object_under(app, geo, sh, p));
-        let handle = under.and_then(|(.., h)| h);
-        if let Some(p) = at
-            && let Some((obj, _, _)) = under
-        {
-            if primary_clicked && !primary_drag {
-                // Shift+click adds the object to the selection or takes it out; a plain click
-                // selects it alone, collapsing a multiple selection it was part of.
-                if mods.shift && handle.is_none() {
-                    app.toggle_object_selection(obj);
-                    return;
-                }
-                app.selected_objects = vec![obj];
-                if resp.double_clicked() && app.open_object(obj) != crate::objects::OpenAction::Select {
-                    return;
-                }
-                return;
-            }
-            // A drag keeps the selection it starts in: Shift+drag adds the grabbed object,
-            // and dragging one of several selected objects moves them all together.
-            if handle.is_none() {
-                if mods.shift {
-                    if !app.is_object_selected(obj) {
-                        app.selected_objects.push(obj);
-                    }
-                } else if !app.is_object_selected(obj) {
-                    app.selected_objects = vec![obj];
-                }
-            } else {
-                app.selected_objects = vec![obj];
-            }
-            if primary_drag && let Some(a) = sh.object_anchor(obj) {
-                let group = if handle.is_none() {
-                    app.selected_objects
-                        .iter()
-                        .filter(|o| **o != obj)
-                        .filter_map(|o| sh.object_anchor(*o).map(|ga| (*o, ga.cell, ga.dx, ga.dy)))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                app.grid.drag = Drag::Object { obj, start: p, orig: (a.cell, a.dx, a.dy, a.width, a.height), group, handle, stepped: false };
-                // The first recognised drag frame already holds movement away from the press.
-                if let Some(now) = pos {
-                    drag_object(app, geo, sh, now);
-                }
-            }
-            return;
-        }
-        // A corner of the selected chart's values outline drags the block the chart plots
-        // (#4389); a click on it keeps the chart selected.
-        if let Some(p) = at
-            && app.editor.is_none()
-            && let Some((chart, orig, corner)) = crate::chartview::chart_data_handle(app, geo, sh, p)
-        {
-            if primary_drag {
-                app.grid.drag = Drag::ChartData { chart, orig, corner, to: None };
-                if let Some(now) = pos {
-                    drag_chart_data(app, geo, sh, now);
-                }
-            }
-            return;
-        }
-        app.selected_objects.clear();
     }
     // A right-click on a chart, picture, shape, slicer or form control opens the object's menu, not
     // the cell's under it; a right press that wobbles into a drag counts too (#2067). On a form
@@ -491,9 +519,19 @@ fn handle_connector_tool(app: &mut SheetApp, input: &InteractionInput<'_>) -> bo
         let glue = crate::chartview::snap_site(geo, sh, q, 14.0);
         let end = glue.and_then(|g| sh.site_pos(g.id, g.idx)).unwrap_or(q);
         let ck = gridcraft_engine::model::ConnectorKind::parse(&kind).unwrap_or_default();
-        let sd = start_glue.map_or((0.0, 0.0), |g| gridcraft_engine::model::preset::site_dir(g.idx));
-        let ed = glue.map_or((0.0, 0.0), |g| gridcraft_engine::model::preset::site_dir(g.idx));
-        let route = gridcraft_engine::model::preset::connector_route(ck, start, end, sd, ed, None);
+        let sd = start_glue.map_or((0.0, 0.0), |g| sh.site_dir(g.id, g.idx));
+        let ed = glue.map_or((0.0, 0.0), |g| sh.site_dir(g.id, g.idx));
+        let bounds = [start_glue.and_then(|g| sh.shape_box(g.id)), glue.and_then(|g| sh.shape_box(g.id))];
+        let route = gridcraft_engine::model::preset::connector_route_full(gridcraft_engine::model::preset::RouteSpec {
+            kind: ck,
+            s: start,
+            e: end,
+            sd,
+            ed,
+            bend: None,
+            waypoints: &[],
+            bounds,
+        });
         let pts: Vec<Pos2> = route.iter().map(|&r| geo.mirror_pos(crate::chartview::sheet_to_screen(geo, sh, r))).collect();
         let accent = Tokens::get(&input.context).accent;
         for seg in pts.windows(2) {
@@ -520,8 +558,10 @@ fn handle_connector_tool(app: &mut SheetApp, input: &InteractionInput<'_>) -> bo
     true
 }
 
-/// A press on a selected connector's endpoint or elbow bend handle starts
-/// that drag instead of moving/resizing the connector.
+/// A press on a selected connector's endpoint, bend point or segment starts
+/// that drag instead of moving/resizing the connector. Dragging a segment
+/// moves it perpendicular (draw.io style), creating or adjusting bends;
+/// dragging a bend point moves it.
 fn connector_handle_press(app: &mut SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> bool {
     for o in app.selected_objects.clone() {
         let Some(sp) = sh.shapes.iter().find(|s| s.id == o.id && s.is_connector()) else { continue };
@@ -532,20 +572,56 @@ fn connector_handle_press(app: &mut SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) ->
                 return true;
             }
         }
-        if let Some(c) = &sp.format.connector
-            && c.kind == gridcraft_engine::model::ConnectorKind::Elbow
-        {
-            let sd = c.start.map_or((0.0, 0.0), |g| gridcraft_engine::model::preset::site_dir(g.idx));
-            let ed = c.end.map_or((0.0, 0.0), |g| gridcraft_engine::model::preset::site_dir(g.idx));
-            let route = gridcraft_engine::model::preset::connector_route(c.kind, a, b, sd, ed, c.bend);
-            if route.len() >= 4 {
-                let m = route[route.len() / 2 - 1];
-                let n = route[route.len() / 2];
-                let mid = crate::chartview::sheet_to_screen(geo, sh, ((m.0 + n.0) / 2.0, (m.1 + n.1) / 2.0));
-                if mid.distance(p) <= 9.0 {
-                    app.grid.drag = Drag::ConnectorBend { id: sp.id, stepped: false };
-                    return true;
-                }
+        let Some(c) = &sp.format.connector else { continue };
+        if c.kind != gridcraft_engine::model::ConnectorKind::Elbow {
+            continue;
+        }
+        let Some(route) = sh.connector_route(sp) else { continue };
+        if route.len() < 3 {
+            continue;
+        }
+        for (i, q) in route.iter().enumerate().skip(1).take(route.len() - 2) {
+            if crate::chartview::sheet_to_screen(geo, sh, *q).distance(p) <= 8.0 {
+                app.grid.drag = Drag::ConnectorWaypoint { id: sp.id, index: i - 1, orig_route: route.clone(), stepped: false };
+                return true;
+            }
+        }
+        for (i, seg) in route.windows(2).enumerate() {
+            let u = crate::chartview::sheet_to_screen(geo, sh, seg[0]);
+            let v = crate::chartview::sheet_to_screen(geo, sh, seg[1]);
+            let mid = pos2((u.x + v.x) / 2.0, (u.y + v.y) / 2.0);
+            let d = v - u;
+            let l2 = d.length_sq();
+            let tt = if l2 == 0.0 { 0.0 } else { ((p - u).dot(d) / l2).clamp(0.0, 1.0) };
+            if mid.distance(p) <= 9.0 || (u + d * tt).distance(p) <= 6.0 {
+                app.grid.drag = Drag::ConnectorSegment { id: sp.id, segment: i, orig_route: route.clone(), stepped: false };
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Double-clicking a bend point of the selected connector removes that bend
+/// (the route re-orthogonalises through the remaining points; removing the
+/// last one returns to the automatic route).
+fn connector_waypoint_double_click(app: &mut SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> bool {
+    for o in app.selected_objects.clone() {
+        let Some(sp) = sh.shapes.iter().find(|s| s.id == o.id && s.is_connector()) else { continue };
+        let Some(c) = &sp.format.connector else { continue };
+        if c.kind != gridcraft_engine::model::ConnectorKind::Elbow {
+            continue;
+        }
+        let Some(route) = sh.connector_route(sp) else { continue };
+        if route.len() < 3 {
+            continue;
+        }
+        for (i, q) in route.iter().enumerate().skip(1).take(route.len() - 2) {
+            if crate::chartview::sheet_to_screen(geo, sh, *q).distance(p) <= 8.0 {
+                let waypoints: Vec<_> =
+                    route[1..route.len() - 1].iter().enumerate().filter(|(j, _)| *j != i - 1).map(|(_, q)| json!([q.0, q.1])).collect();
+                let _ = app.run("connector.setRoute", json!({"id": sp.id, "waypoints": waypoints}));
+                return true;
             }
         }
     }
@@ -1149,30 +1225,52 @@ fn handle_dragging(app: &mut SheetApp, input: &InteractionInput<'_>) {
                     app.grid.drag = Drag::ConnectorEnd { id, start, stepped: true };
                 }
             }
-            Drag::ConnectorBend { id, stepped } => {
-                if let Some(sp) = sh.shapes.iter().find(|x| x.id == id && x.is_connector())
-                    && let Some((a, b)) = sh.connector_endpoints(sp)
-                {
-                    let q = crate::chartview::screen_to_sheet(geo, sh, p);
-                    // Bend fraction along the dominant run between the ends.
-                    let bend = if (b.0 - a.0).abs() >= (b.1 - a.1).abs() {
-                        if (b.0 - a.0).abs() < 0.01 { 0.5 } else { (q.0 - a.0) / (b.0 - a.0) }
-                    } else if (b.1 - a.1).abs() < 0.01 {
-                        0.5
+            Drag::ConnectorSegment { id, segment, orig_route, stepped } => {
+                let q = crate::chartview::screen_to_sheet(geo, sh, p);
+                if orig_route.len() >= 3 && segment + 1 < orig_route.len() {
+                    let (u, v) = (orig_route[segment], orig_route[segment + 1]);
+                    let mut interior: Vec<(f32, f32)> = orig_route[1..orig_route.len() - 1].to_vec();
+                    // Move the segment perpendicular to itself; the glued
+                    // endpoints stay, so an end segment gains a bend.
+                    if (u.1 - v.1).abs() < 0.01 {
+                        let dy = q.1 - u.1;
+                        if segment > 0 {
+                            interior[segment - 1].1 += dy;
+                        }
+                        if segment < interior.len() {
+                            interior[segment].1 += dy;
+                        }
                     } else {
-                        (q.1 - a.1) / (b.1 - a.1)
-                    };
+                        let dx = q.0 - u.0;
+                        if segment > 0 {
+                            interior[segment - 1].0 += dx;
+                        }
+                        if segment < interior.len() {
+                            interior[segment].0 += dx;
+                        }
+                    }
                     let revision = app.session.active().map(|d| d.revision);
-                    let _ = app.session.run(
-                        "connector.setEnd",
-                        json!({
-                            "id": id, "end": "end", "bend": bend.clamp(0.0, 1.0),
-                        }),
-                    );
+                    let waypoints: Vec<_> = interior.iter().map(|q| json!([q.0, q.1])).collect();
+                    let _ = app.session.run("connector.setRoute", json!({"id": id, "waypoints": waypoints}));
                     if stepped {
                         coalesce_last_undo(app);
                     } else if app.session.active().map(|d| d.revision) != revision {
-                        app.grid.drag = Drag::ConnectorBend { id, stepped: true };
+                        app.grid.drag = Drag::ConnectorSegment { id, segment, orig_route, stepped: true };
+                    }
+                }
+            }
+            Drag::ConnectorWaypoint { id, index, orig_route, stepped } => {
+                let q = crate::chartview::screen_to_sheet(geo, sh, p);
+                if orig_route.len() >= 3 && index + 1 < orig_route.len() - 1 {
+                    let mut interior: Vec<(f32, f32)> = orig_route[1..orig_route.len() - 1].to_vec();
+                    interior[index] = q;
+                    let revision = app.session.active().map(|d| d.revision);
+                    let waypoints: Vec<_> = interior.iter().map(|q| json!([q.0, q.1])).collect();
+                    let _ = app.session.run("connector.setRoute", json!({"id": id, "waypoints": waypoints}));
+                    if stepped {
+                        coalesce_last_undo(app);
+                    } else if app.session.active().map(|d| d.revision) != revision {
+                        app.grid.drag = Drag::ConnectorWaypoint { id, index, orig_route, stepped: true };
                     }
                 }
             }
@@ -1699,7 +1797,7 @@ fn rotate_object(app: &mut SheetApp, obj: ObjRef, rect: Rect, p: Pos2, snap: boo
 /// Moves the dragged object, or resizes it from the grabbed handle, to follow the pointer at `p`
 /// (logical coordinates). The whole drag coalesces into one undo step of its own.
 fn drag_object(app: &mut SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) {
-    let Drag::Object { obj, start, orig, group, handle, stepped } = app.grid.drag.clone() else { return };
+    let Drag::Object { obj, start, orig, group, handle, stepped, last_d } = app.grid.drag.clone() else { return };
     let d = (p - start) / geo.z;
     if handle.is_none() && !group.is_empty() {
         // The whole selection follows the pointer, stopped at the sheet's edge together so
@@ -1710,10 +1808,21 @@ fn drag_object(app: &mut SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) {
             .collect();
         let dx = d.x.max(-placed.iter().map(|(_, x, _)| *x).fold(f32::INFINITY, f32::min));
         let dy = d.y.max(-placed.iter().map(|(_, _, y)| *y).fold(f32::INFINITY, f32::min));
+        // A connector's anchor is its route box, reset by every sync, so it
+        // is sent incrementally from where it is now rather than absolutely.
+        let inc = vec2(dx, dy) - last_d;
+        if let Drag::Object { last_d, .. } = &mut app.grid.drag {
+            *last_d = vec2(dx, dy);
+        }
         let objects: Vec<_> = placed
             .iter()
             .map(|(o, x, y)| {
-                let (x0, y0) = (x + dx, y + dy);
+                let (x0, y0) = if sh.shapes.iter().any(|s| s.id == o.id && s.is_connector()) {
+                    let a = sh.object_anchor(*o).map(|a| sh.anchor_box(&a)).unwrap_or((*x, *y, 0.0, 0.0));
+                    ((a.0 + inc.x).max(0.0), (a.1 + inc.y).max(0.0))
+                } else {
+                    (x + dx, y + dy)
+                };
                 let nc = CellRef::new(sh.row_at(f64::from(y0)), sh.col_at(f64::from(x0)));
                 json!({"kind": o.kind.name(), "id": o.id, "at": nc.a1(), "dx": x0 - sh.col_left(nc.col) as f32, "dy": y0 - sh.row_top(nc.row) as f32})
             })
@@ -1748,6 +1857,29 @@ fn drag_object(app: &mut SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) {
             [x0, y0, x0 + w, y0 + h]
         }
     };
+    let (x0, y0, x1, y1) = if sh.shapes.iter().any(|s| s.id == obj.id && s.is_connector()) {
+        // Incremental, as in the group drag: the anchor resets to the route
+        // box each frame, so send this frame's movement from the current box.
+        let inc = d - last_d;
+        let a = sh.object_anchor(obj).map(|a| sh.anchor_box(&a)).unwrap_or((x0, y0, x1 - x0, y1 - y0));
+        if handle.is_some() {
+            let (pw, ph) = (orig.3, orig.4);
+            let dw = (x1 - x0) - pw;
+            let dh = (y1 - y0) - ph;
+            let nx = (a.0 + inc.x * if x0 != sh.col_left(orig.0.col) as f32 + orig.1 { 1.0 } else { 0.0 }).max(0.0);
+            let ny = (a.1 + inc.y * if y0 != sh.row_top(orig.0.row) as f32 + orig.2 { 1.0 } else { 0.0 }).max(0.0);
+            (nx, ny, nx + (a.2 + dw - (a.2 - pw)).max(1.0), ny + (a.3 + dh - (a.3 - ph)).max(0.0))
+        } else {
+            let nx = (a.0 + inc.x).max(0.0);
+            let ny = (a.1 + inc.y).max(0.0);
+            (nx, ny, nx + a.2, ny + a.3)
+        }
+    } else {
+        (x0, y0, x1, y1)
+    };
+    if let Drag::Object { last_d, .. } = &mut app.grid.drag {
+        *last_d = d;
+    }
     // Re-anchor at the cell under the new top-left.
     let nc = CellRef::new(sh.row_at(y0 as f64), sh.col_at(x0 as f64));
     let mut params = json!({

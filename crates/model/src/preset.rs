@@ -1029,78 +1029,382 @@ pub struct Connector {
     pub head_start: ArrowHead,
     pub head_end: ArrowHead,
     /// Elbow middle-segment position as a fraction along the run; `None` is midway.
+    /// Legacy single-bend adjustment (from XLSX `adj1`); manual `waypoints` win.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bend: Option<f32>,
+    /// Manual interior route points in sheet points (draw.io-style bends).
+    /// Empty means the route is automatic. Segment/waypoint drags fill this
+    /// with the whole interior of the route, so later shape moves can shift
+    /// the bends gradually instead of snapping back to the automatic route.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waypoints: Vec<Pt>,
+    /// Explicit free endpoints in sheet points. The anchor box is the whole
+    /// route's bounding box (a loop-around route extends past the endpoints),
+    /// so free ends can no longer be read off the anchor corners. `None`
+    /// falls back to the anchor corners (older files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_pt: Option<Pt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_pt: Option<Pt>,
+    /// The route as last synced (sheet points), for painters that only have
+    /// the shape and its anchor box (print, external SVG/PNG).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route: Vec<Pt>,
+    /// Bounding box of `route` at the last sync; comparing it with the anchor
+    /// box tells a copy/move offset from a glued shape having moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_box: Option<(f32, f32, f32, f32)>,
 }
 impl Connector {
     /// Free endpoints from the anchor box (x, y, w, h in sheet points).
     pub fn free_endpoints(&self, b: (f32, f32, f32, f32)) -> (Pt, Pt) {
         let (x, y, w, h) = b;
-        let s = (if self.flip_h { x + w } else { x }, if self.flip_v { y + h } else { y });
-        let e = (if self.flip_h { x } else { x + w }, if self.flip_v { y } else { y + h });
+        let s = self.start_pt.unwrap_or((if self.flip_h { x + w } else { x }, if self.flip_v { y + h } else { y }));
+        let e = self.end_pt.unwrap_or((if self.flip_h { x } else { x + w }, if self.flip_v { y } else { y + h }));
         (s, e)
     }
+    /// The synced route mapped into a local rect (x, y, w, h), for painters
+    /// without the sheet. Falls back to routing between the rect corners.
+    pub fn local_route(&self, rect: (f32, f32, f32, f32)) -> Vec<Pt> {
+        if self.route.len() >= 2
+            && let Some(rb) = self.route_box
+        {
+            let sx = if rb.2.abs() > 0.001 { rect.2 / rb.2 } else { 0.0 };
+            let sy = if rb.3.abs() > 0.001 { rect.3 / rb.3 } else { 0.0 };
+            return self.route.iter().map(|q| (rect.0 + (q.0 - rb.0) * sx, rect.1 + (q.1 - rb.1) * sy)).collect();
+        }
+        let (s, e) = self.free_endpoints(rect);
+        let sd = self.start.map_or((0.0, 0.0), |g| site_dir(g.idx));
+        let ed = self.end.map_or((0.0, 0.0), |g| site_dir(g.idx));
+        connector_route(self.kind, s, e, sd, ed, self.bend)
+    }
+    /// Shifts every stored sheet point by (dx, dy): a copy/paste offset.
+    pub fn shift(&mut self, dx: f32, dy: f32) {
+        for p in self.waypoints.iter_mut().chain(self.route.iter_mut()) {
+            p.0 += dx;
+            p.1 += dy;
+        }
+        for p in [&mut self.start_pt, &mut self.end_pt].into_iter().flatten() {
+            p.0 += dx;
+            p.1 += dy;
+        }
+        if let Some(rb) = &mut self.route_box {
+            rb.0 += dx;
+            rb.1 += dy;
+        }
+    }
 }
-/// The polyline a connector draws, in sheet points. `sd`/`ed` are the outward
-/// directions at glued ends (zero for free ends).
-pub fn connector_route(kind: ConnectorKind, s: Pt, e: Pt, sd: Pt, ed: Pt, bend: Option<f32>) -> Vec<Pt> {
+/// Stub length a glued elbow/curved connector first runs out of its shape.
+pub const CONNECTOR_STUB: f32 = 18.0;
+
+/// Cardinal (axis-aligned) version of an outward direction: corner sites
+/// (diagonal) exit along whichever axis leads toward `toward`.
+pub fn cardinal_dir(dir: Pt, from: Pt, toward: Pt) -> Pt {
+    if dir == (0.0, 0.0) {
+        return dir;
+    }
+    if dir.0 == 0.0 || dir.1 == 0.0 {
+        // Not signum(): signum(0.0) is 1.0, which would diagonalise the stub.
+        let sgn = |v: f32| {
+            if v > 0.0 {
+                1.0
+            } else if v < 0.0 {
+                -1.0
+            } else {
+                0.0
+            }
+        };
+        return (sgn(dir.0), sgn(dir.1));
+    }
+    // Diagonal (corner site): prefer the axis on which the other end lies
+    // further out, so the stub heads away from the shape toward the target.
+    let dx = (toward.0 - from.0) * dir.0.signum();
+    let dy = (toward.1 - from.1) * dir.1.signum();
+    if dx >= dy { (dir.0.signum(), 0.0) } else { (0.0, dir.1.signum()) }
+}
+
+fn simplify_route(mut pts: Vec<Pt>) -> Vec<Pt> {
+    pts.dedup_by(|a, b| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01);
+    let mut i = 1;
+    while i + 1 < pts.len() {
+        let (a, b, c) = (pts[i - 1], pts[i], pts[i + 1]);
+        let collinear = (((a.0 - b.0).abs() < 0.01 && (b.0 - c.0).abs() < 0.01) || ((a.1 - b.1).abs() < 0.01 && (b.1 - c.1).abs() < 0.01))
+            && (b.0 - a.0) * (c.0 - b.0) + (b.1 - a.1) * (c.1 - b.1) >= 0.0;
+        // A spike that goes out and straight back along the same line is kept
+        // only at the ends (the stub); interior spikes collapse.
+        let spike = (a.0 - c.0).abs() < 0.01 && (a.1 - c.1).abs() < 0.01;
+        if collinear || spike {
+            pts.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    pts.dedup_by(|a, b| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01);
+    pts
+}
+
+/// Whether segment a-b passes through the interior of box (x, y, w, h).
+/// Running along an edge or touching a corner does not count.
+pub fn segment_crosses_box(a: Pt, b: Pt, bx: (f32, f32, f32, f32)) -> bool {
+    let (x, y, w, h) = bx;
+    let eps = 0.01;
+    if (a.1 - b.1).abs() < eps {
+        // Horizontal: strictly inside vertically, overlapping horizontally.
+        a.1 > y + eps && a.1 < y + h - eps && a.0.min(b.0) < x + w - eps && a.0.max(b.0) > x + eps
+    } else if (a.0 - b.0).abs() < eps {
+        a.0 > x + eps && a.0 < x + w - eps && a.1.min(b.1) < y + h - eps && a.1.max(b.1) > y + eps
+    } else {
+        // Diagonal (straight/curved sampling): sample the middle.
+        (1..8).any(|i| {
+            let t = i as f32 / 8.0;
+            let q = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+            q.0 > x + eps && q.0 < x + w - eps && q.1 > y + eps && q.1 < y + h - eps
+        })
+    }
+}
+
+/// Automatic elbow route: leaves the start along `sd` and enters the end
+/// against `ed` (both cardinal, zero for a free end), never crossing the
+/// interior of either connected shape's box when an orthogonal route around
+/// them exists. `bounds` are the glued shapes' boxes (start, end).
+fn auto_elbow(s: Pt, e: Pt, sd: Pt, ed: Pt, bend: Option<f32>, bounds: &[Option<(f32, f32, f32, f32)>; 2]) -> Vec<Pt> {
+    let stub = CONNECTOR_STUB;
+    let s1 = if sd == (0.0, 0.0) { s } else { (s.0 + sd.0 * stub, s.1 + sd.1 * stub) };
+    let e1 = if ed == (0.0, 0.0) { e } else { (e.0 + ed.0 * stub, e.1 + ed.1 * stub) };
+    // Candidate grid lines: endpoints, stubs, shape edges with clearance,
+    // centres and the midway line (or the legacy bend position).
+    let mut xs = vec![s.0, s1.0, e.0, e1.0];
+    let mut ys = vec![s.1, s1.1, e.1, e1.1];
+    for b in bounds.iter().flatten() {
+        xs.extend([b.0 - stub, b.0, b.0 + b.2 / 2.0, b.0 + b.2, b.0 + b.2 + stub]);
+        ys.extend([b.1 - stub, b.1, b.1 + b.3 / 2.0, b.1 + b.3, b.1 + b.3 + stub]);
+    }
+    let f = bend.unwrap_or(0.5).clamp(0.0, 1.0);
+    xs.push(s1.0 + (e1.0 - s1.0) * f);
+    ys.push(s1.1 + (e1.1 - s1.1) * f);
+    let clean = |v: &mut Vec<f32>| {
+        v.retain(|x| x.is_finite());
+        v.sort_by(|a, b| a.total_cmp(b));
+        v.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+    };
+    clean(&mut xs);
+    clean(&mut ys);
+    let node = |x: f32, y: f32, xs: &[f32], ys: &[f32]| -> Option<(usize, usize)> {
+        let xi = xs.iter().position(|v| (v - x).abs() < 0.01)?;
+        let yi = ys.iter().position(|v| (v - y).abs() < 0.01)?;
+        Some((xi, yi))
+    };
+    let (Some(start), Some(goal)) = (node(s1.0, s1.1, &xs, &ys), node(e1.0, e1.1, &xs, &ys)) else {
+        return simplify_route(vec![s, s1, e1, e]);
+    };
+    let boxes: Vec<(f32, f32, f32, f32)> = bounds.iter().flatten().copied().collect();
+    let blocked = |a: Pt, b: Pt| boxes.iter().any(|bx| segment_crosses_box(a, b, *bx));
+    // Dijkstra over (grid node, incoming axis 0=none 1=horizontal 2=vertical),
+    // costing length plus a bend penalty, so the route prefers few bends and
+    // then the shortest clean way around. A hair of top/left preference makes
+    // the loop-around case (equal left/right) deterministic.
+    let (nx, ny) = (xs.len(), ys.len());
+    let idx = |x: usize, y: usize, d: usize| (y * nx + x) * 3 + d;
+    let mut dist = vec![f32::INFINITY; nx * ny * 3];
+    let mut prev: Vec<Option<usize>> = vec![None; nx * ny * 3];
+    let start_dir = if sd.0 != 0.0 {
+        1
+    } else if sd.1 != 0.0 {
+        2
+    } else {
+        0
+    };
+    dist[idx(start.0, start.1, start_dir)] = 0.0;
+    let mut open: Vec<(f32, usize)> = vec![(0.0, idx(start.0, start.1, start_dir))];
+    let bend_x = s1.0 + (e1.0 - s1.0) * f;
+    let bend_y = s1.1 + (e1.1 - s1.1) * f;
+    while let Some(pos) = open.iter().enumerate().min_by(|a, b| a.1.0.total_cmp(&b.1.0)).map(|(i, _)| i) {
+        let (cost, state) = open.swap_remove(pos);
+        if cost > dist[state] + 0.001 {
+            continue;
+        }
+        let d = state % 3;
+        let (x, y) = ((state / 3) % nx, state / 3 / nx);
+        if (x, y) == goal {
+            // Reconstruct.
+            let mut cur = Some(state);
+            let mut rev = Vec::new();
+            while let Some(st) = cur {
+                rev.push((xs[(st / 3) % nx], ys[st / 3 / nx]));
+                cur = prev[st];
+            }
+            rev.reverse();
+            let mut pts = vec![s];
+            pts.extend(rev);
+            pts.push(e);
+            return simplify_route(pts);
+        }
+        for (dx, dy, nd) in [(-1isize, 0isize, 1usize), (1, 0, 1), (0, -1, 2), (0, 1, 2)] {
+            let (qx, qy) = (x as isize + dx, y as isize + dy);
+            if qx < 0 || qy < 0 || qx as usize >= nx || qy as usize >= ny {
+                continue;
+            }
+            let (qx, qy) = (qx as usize, qy as usize);
+            let (a, b) = ((xs[x], ys[y]), (xs[qx], ys[qy]));
+            if blocked(a, b) {
+                continue;
+            }
+            // Never double back out of the start stub, and only arrive at the
+            // goal along the end stub's axis (entering perpendicular).
+            if (x, y) == start && ((sd.0 != 0.0 && dx as f32 == -sd.0) || (sd.1 != 0.0 && dy as f32 == -sd.1)) {
+                continue;
+            }
+            // Do not pass through an endpoint itself on the way around.
+            let near = |u: Pt, v: Pt| (u.0 - v.0).abs() < 0.01 && (u.1 - v.1).abs() < 0.01;
+            if (near(b, s) && (qx, qy) != start) || (near(b, e) && (qx, qy) != goal) {
+                continue;
+            }
+            // The first step out of a glued start must continue the stub
+            // direction (no immediate doubling back into the shape), and the
+            // last step into a glued end must arrive along its stub axis.
+            let mut step = (a.0 - b.0).abs() + (a.1 - b.1).abs();
+            if d != 0 && d != nd {
+                step += 12.0;
+            }
+            // Keep clear of the shapes: running along an edge is legal but
+            // reads as part of the shape, so hug routes cost extra.
+            let len = (a.0 - b.0).abs() + (a.1 - b.1).abs();
+            if boxes.iter().any(|bx| segment_crosses_box(a, b, (bx.0 - stub / 2.0, bx.1 - stub / 2.0, bx.2 + stub, bx.3 + stub))) {
+                step += len * 0.25;
+            }
+            // Prefer the midway line for the middle segment, as Excel's
+            // crank sits halfway rather than against one shape.
+            if bend.is_none() {
+                let off = if nd == 1 { (a.1 - bend_y).abs() } else { (a.0 - bend_x).abs() };
+                step += len * off * 0.0001;
+            }
+            // Legacy bend: keep the middle segment near its old position.
+            if bend.is_some() {
+                if nd == 2 && sd.0 != 0.0 {
+                    step += (a.0 - bend_x).abs() * 0.5;
+                } else if nd == 1 && sd.1 != 0.0 {
+                    step += (a.1 - bend_y).abs() * 0.5;
+                }
+            }
+            step += 0.0001 * (b.0 + b.1);
+            let ns = idx(qx, qy, nd);
+            if cost + step < dist[ns] - 0.001 {
+                dist[ns] = cost + step;
+                prev[ns] = Some(state);
+                open.push((dist[ns], ns));
+            }
+        }
+    }
+    // No clean route on the candidate grid (shapes overlap): fall back to the
+    // simple stub-to-stub crank rather than nothing.
+    let mid = if sd.0 != 0.0 || (sd == (0.0, 0.0) && ed.0 != 0.0) {
+        vec![s, s1, (s1.0 + (e1.0 - s1.0) * f, s1.1), (s1.0 + (e1.0 - s1.0) * f, e1.1), e1, e]
+    } else {
+        vec![s, s1, (s1.0, s1.1 + (e1.1 - s1.1) * f), (e1.0, s1.1 + (e1.1 - s1.1) * f), e1, e]
+    };
+    simplify_route(mid)
+}
+
+/// Manual route through `waypoints`: orthogonalised, still leaving/entering
+/// glued ends perpendicular to their side (a stub is inserted when the first
+/// waypoint would otherwise pull the line sideways out of the shape).
+fn manual_elbow(s: Pt, e: Pt, sd: Pt, ed: Pt, waypoints: &[Pt]) -> Vec<Pt> {
+    let stub = CONNECTOR_STUB;
+    let mut raw = vec![s];
+    if sd != (0.0, 0.0) {
+        raw.push((s.0 + sd.0 * stub, s.1 + sd.1 * stub));
+    }
+    raw.extend(waypoints.iter().copied());
+    if ed != (0.0, 0.0) {
+        raw.push((e.0 + ed.0 * stub, e.1 + ed.1 * stub));
+    }
+    raw.push(e);
+    let mut pts: Vec<Pt> = Vec::new();
+    for q in raw {
+        if let Some(&a) = pts.last()
+            && (a.0 - q.0).abs() > 0.01
+            && (a.1 - q.1).abs() > 0.01
+        {
+            // Diagonal leg: insert the corner that keeps the previous
+            // segment's axis first (alternating bends, draw.io style).
+            let prev_h = pts.len() >= 2 && (pts[pts.len() - 2].1 - a.1).abs() < 0.01;
+            pts.push(if prev_h { (q.0, a.1) } else { (a.0, q.1) });
+        }
+        pts.push(q);
+    }
+    simplify_route(pts)
+}
+
+/// What a connector route is computed from: endpoints, the outward
+/// directions at glued ends (zero for free ends), the glued shapes' boxes,
+/// manual bends (empty = automatic route) and the legacy bend fraction.
+pub struct RouteSpec<'a> {
+    pub kind: ConnectorKind,
+    pub s: Pt,
+    pub e: Pt,
+    pub sd: Pt,
+    pub ed: Pt,
+    pub bend: Option<f32>,
+    pub waypoints: &'a [Pt],
+    pub bounds: [Option<(f32, f32, f32, f32)>; 2],
+}
+
+/// The polyline a connector draws, in sheet points.
+pub fn connector_route_full(spec: RouteSpec<'_>) -> Vec<Pt> {
+    let RouteSpec { kind, s, e, sd, ed, bend, waypoints, bounds } = spec;
+    let bounds = &bounds;
+    let sd = cardinal_dir(sd, s, e);
+    let ed = cardinal_dir(ed, e, s);
     match kind {
         ConnectorKind::Straight => vec![s, e],
         ConnectorKind::Curved => {
-            let d = ((e.0 - s.0).powi(2) + (e.1 - s.1).powi(2)).sqrt().max(1.0);
-            let dir = |v: Pt, f: Pt| if v == (0.0, 0.0) { f } else { v };
-            let sd = dir(sd, ((e.0 - s.0) / d, (e.1 - s.1) / d));
-            let ed = dir(ed, ((s.0 - e.0) / d, (s.1 - e.1) / d));
-            let k = d * 0.4;
-            cubic(s, (s.0 + sd.0 * k, s.1 + sd.1 * k), (e.0 + ed.0 * k, e.1 + ed.1 * k), e, 24)
+            if waypoints.is_empty() {
+                let d = ((e.0 - s.0).powi(2) + (e.1 - s.1).powi(2)).sqrt().max(1.0);
+                let dir = |v: Pt, f: Pt| if v == (0.0, 0.0) { f } else { v };
+                let sd = dir(sd, ((e.0 - s.0) / d, (e.1 - s.1) / d));
+                let ed = dir(ed, ((s.0 - e.0) / d, (s.1 - e.1) / d));
+                let k = (d * 0.4).max(CONNECTOR_STUB);
+                cubic(s, (s.0 + sd.0 * k, s.1 + sd.1 * k), (e.0 + ed.0 * k, e.1 + ed.1 * k), e, 24)
+            } else {
+                // Smooth curve through the waypoints, tangent to the sides at
+                // the ends (Catmull-Rom sampled as cubics).
+                let stub = CONNECTOR_STUB;
+                let mut ctrl = vec![s];
+                if sd != (0.0, 0.0) {
+                    ctrl.push((s.0 + sd.0 * stub, s.1 + sd.1 * stub));
+                }
+                ctrl.extend(waypoints.iter().copied());
+                if ed != (0.0, 0.0) {
+                    ctrl.push((e.0 + ed.0 * stub, e.1 + ed.1 * stub));
+                }
+                ctrl.push(e);
+                let mut out = Vec::new();
+                for i in 0..ctrl.len() - 1 {
+                    let p0 = ctrl[i.saturating_sub(1)];
+                    let (p1, p2) = (ctrl[i], ctrl[i + 1]);
+                    let p3 = ctrl[(i + 2).min(ctrl.len() - 1)];
+                    let c1 = (p1.0 + (p2.0 - p0.0) / 6.0, p1.1 + (p2.1 - p0.1) / 6.0);
+                    let c2 = (p2.0 - (p3.0 - p1.0) / 6.0, p2.1 - (p3.1 - p1.1) / 6.0);
+                    let seg = cubic(p1, c1, c2, p2, 12);
+                    out.extend(if i == 0 { seg } else { seg.into_iter().skip(1).collect::<Vec<_>>() });
+                }
+                out
+            }
         }
         ConnectorKind::Elbow => {
-            // Leave each end along its outward direction (dominant axis),
-            // then one middle segment; `bend` slides that segment.
-            let horiz = |v: Pt| v.0.abs() >= v.1.abs();
-            let s_h = if sd == (0.0, 0.0) { (e.0 - s.0).abs() >= (e.1 - s.1).abs() } else { horiz(sd) };
-            let e_h = if ed == (0.0, 0.0) { s_h } else { horiz(ed) };
-            let f = bend.unwrap_or(0.5).clamp(0.0, 1.0);
-            let stub = 18.0;
-            let s2 = if sd == (0.0, 0.0) {
-                s
-            } else if s_h {
-                (s.0 + sd.0.signum() * stub, s.1)
+            if waypoints.is_empty() {
+                auto_elbow(s, e, sd, ed, bend, bounds)
             } else {
-                (s.0, s.1 + sd.1.signum() * stub)
-            };
-            let e2 = if ed == (0.0, 0.0) {
-                e
-            } else if e_h {
-                (e.0 + ed.0.signum() * stub, e.1)
-            } else {
-                (e.0, e.1 + ed.1.signum() * stub)
-            };
-            let mut pts = vec![s];
-            if s2 != s {
-                pts.push(s2);
+                manual_elbow(s, e, sd, ed, waypoints)
             }
-            if s_h && e_h {
-                let mx = s2.0 + (e2.0 - s2.0) * f;
-                pts.push((mx, s2.1));
-                pts.push((mx, e2.1));
-            } else if !s_h && !e_h {
-                let my = s2.1 + (e2.1 - s2.1) * f;
-                pts.push((s2.0, my));
-                pts.push((e2.0, my));
-            } else if s_h {
-                pts.push((e2.0, s2.1));
-            } else {
-                pts.push((s2.0, e2.1));
-            }
-            if e2 != e {
-                pts.push(e2);
-            }
-            pts.push(e);
-            pts.dedup_by(|a, b| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01);
-            pts
         }
     }
+}
+
+/// The polyline a connector draws, in sheet points. `sd`/`ed` are the outward
+/// directions at glued ends (zero for free ends).
+pub fn connector_route(kind: ConnectorKind, s: Pt, e: Pt, sd: Pt, ed: Pt, bend: Option<f32>) -> Vec<Pt> {
+    connector_route_full(RouteSpec { kind, s, e, sd, ed, bend, waypoints: &[], bounds: [None, None] })
 }
 /// Arrowhead polygon at `tip`, pointing along unit `dir`, `size` points long.
 pub fn arrowhead_poly(head: ArrowHead, tip: Pt, dir: Pt, size: f32) -> Poly {
@@ -1172,6 +1476,97 @@ mod tests {
         let r2 = connector_route(ConnectorKind::Elbow, (0.0, 0.0), (100.0, 60.0), (1.0, 0.0), (-1.0, 0.0), Some(0.25));
         assert!(r2.iter().any(|p| (p.0 - 34.0).abs() < 1.0), "{r2:?}");
     }
+
+    #[test]
+    fn elbow_route_respects_sides_and_avoids_connected_shapes() {
+        // Two stacked boxes; every side pair routes orthogonally, leaves and
+        // enters perpendicular to its side, and never crosses either box.
+        let a = (100.0, 40.0, 120.0, 60.0);
+        let b = (100.0, 220.0, 120.0, 60.0);
+        let site = |bx: (f32, f32, f32, f32), idx: u8| {
+            let (fx, fy) = connection_sites()[idx as usize];
+            (bx.0 + fx * bx.2, bx.1 + fy * bx.3)
+        };
+        for si in 0..4u8 {
+            for ei in 0..4u8 {
+                let (s, e) = (site(a, si), site(b, ei));
+                let r = connector_route_full(RouteSpec {
+                    kind: ConnectorKind::Elbow,
+                    s,
+                    e,
+                    sd: site_dir(si),
+                    ed: site_dir(ei),
+                    bend: None,
+                    waypoints: &[],
+                    bounds: [Some(a), Some(b)],
+                });
+                assert_eq!(r.first(), Some(&s), "{si}->{ei} {r:?}");
+                assert_eq!(r.last(), Some(&e), "{si}->{ei} {r:?}");
+                for w in r.windows(2) {
+                    assert!(w[0].0 == w[1].0 || w[0].1 == w[1].1, "{si}->{ei} {r:?}");
+                    assert!(!segment_crosses_box(w[0], w[1], a), "{si}->{ei} crosses start {r:?}");
+                    assert!(!segment_crosses_box(w[0], w[1], b), "{si}->{ei} crosses end {r:?}");
+                }
+                // First segment along the start side's outward direction,
+                // last segment against the end side's.
+                let sd = site_dir(si);
+                let first = (r[1].0 - r[0].0, r[1].1 - r[0].1);
+                assert!(first.0 * sd.0 + first.1 * sd.1 > 0.0, "{si}->{ei} first {r:?}");
+                let ed = site_dir(ei);
+                let n = r.len();
+                let last = (r[n - 1].0 - r[n - 2].0, r[n - 1].1 - r[n - 2].1);
+                assert!(last.0 * ed.0 + last.1 * ed.1 < 0.0, "{si}->{ei} last {r:?}");
+            }
+        }
+        // Toyohide's loop: bottom of the lower box around the left into the
+        // top of the upper box.
+        let r = connector_route_full(RouteSpec {
+            kind: ConnectorKind::Elbow,
+            s: site(b, 2),
+            e: site(a, 0),
+            sd: site_dir(2),
+            ed: site_dir(0),
+            bend: None,
+            waypoints: &[],
+            bounds: [Some(b), Some(a)],
+        });
+        assert!(r.iter().any(|p| p.0 < a.0), "loops around the side: {r:?}");
+        assert!(r.iter().any(|p| p.1 > b.1 + b.3), "exits below: {r:?}");
+        assert!(r.iter().any(|p| p.1 < a.1), "enters from above: {r:?}");
+        // Right side out, down, into the left side.
+        let r = connector_route_full(RouteSpec {
+            kind: ConnectorKind::Elbow,
+            s: site(a, 3),
+            e: site(b, 1),
+            sd: site_dir(3),
+            ed: site_dir(1),
+            bend: None,
+            waypoints: &[],
+            bounds: [Some(a), Some(b)],
+        });
+        assert!(r.iter().any(|p| p.0 > a.0 + a.2), "{r:?}");
+        assert!(r.iter().any(|p| p.0 < b.0), "{r:?}");
+    }
+
+    #[test]
+    fn manual_waypoints_route_orthogonally_through_bends() {
+        let r = connector_route_full(RouteSpec {
+            kind: ConnectorKind::Elbow,
+            s: (160.0, 100.0),
+            e: (160.0, 220.0),
+            sd: (0.0, 1.0),
+            ed: (0.0, -1.0),
+            bend: None,
+            waypoints: &[(60.0, 160.0), (260.0, 160.0)],
+            bounds: [None, None],
+        });
+        for w in r.windows(2) {
+            assert!(w[0].0 == w[1].0 || w[0].1 == w[1].1, "{r:?}");
+        }
+        assert!(r.contains(&(60.0, 160.0)) && r.contains(&(260.0, 160.0)), "{r:?}");
+        assert!(r[1].0 == 160.0 && r[1].1 > 100.0, "stub out of the bottom side: {r:?}");
+    }
+
     #[test]
     fn curved_and_straight_endpoints() {
         let c = connector_route(ConnectorKind::Curved, (0.0, 0.0), (80.0, 40.0), (1.0, 0.0), (-1.0, 0.0), None);

@@ -356,3 +356,50 @@ fn connector_tool_drags_between_snap_points_and_follows_shape_move() {
     let conn = sh.shapes.iter().find(|s| s.id == conn_id).unwrap();
     assert_eq!(sh.connector_endpoints(conn).unwrap().1, sh.site_pos(b, 0).unwrap());
 }
+
+#[test]
+fn dragging_a_connector_segment_adds_manual_bends() {
+    let mut session = Session::new();
+    session.new_workbook();
+    let a =
+        session.execute("insert.shape", json!({"preset": "rect", "at": "C3", "width": 140, "height": 60})).unwrap()["shape"].as_u64().unwrap() as u32;
+    let b = session.execute("insert.shape", json!({"preset": "rect", "at": "F10", "width": 140, "height": 60})).unwrap()["shape"].as_u64().unwrap()
+        as u32;
+    let c =
+        session.execute("insert.connector", json!({"type": "elbow", "start": {"id": a, "idx": 2}, "end": {"id": b, "idx": 0}})).unwrap()["connector"]
+            .as_u64()
+            .unwrap() as u32;
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(gridcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1200.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut SheetApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            SheetApp::new(session, Default::default()),
+        );
+    h.run_steps(4);
+    h.state_mut().selected_objects = vec![gridcraft_engine::model::ObjRef::new(gridcraft_engine::model::ObjKind::Shape, c)];
+    h.run_steps(2);
+    let (from, mid_y) = {
+        let sh = h.state().session.doc().unwrap().wb.active().unwrap();
+        let conn = sh.shapes.iter().find(|s| s.id == c).unwrap();
+        let route = sh.connector_route(conn).unwrap();
+        let seg = route.windows(2).find(|w| (w[0].1 - w[1].1).abs() < 0.01 && (w[0].0 - w[1].0).abs() > 20.0).expect("horizontal middle segment");
+        let mid = ((seg[0].0 + seg[1].0) / 2.0, seg[0].1);
+        let bx = sh.anchor_box(&conn.anchor);
+        let r = rect(&h, c);
+        let z = r.width() / bx.2;
+        (egui::pos2(r.left() + (mid.0 - bx.0) * z, r.top() + (mid.1 - bx.1) * z), mid.1)
+    };
+    drag(&mut h, from, from + vec2(0.0, 45.0));
+    h.run_steps(2);
+    let sh = h.state().session.doc().unwrap().wb.active().unwrap();
+    let conn = sh.shapes.iter().find(|s| s.id == c).unwrap();
+    let waypoints = &conn.format.connector.as_ref().unwrap().waypoints;
+    assert!(!waypoints.is_empty(), "segment drag made manual bends");
+    let route = sh.connector_route(conn).unwrap();
+    assert!(route.iter().any(|p| p.1 > mid_y + 20.0), "middle segment moved down: {route:?}");
+}

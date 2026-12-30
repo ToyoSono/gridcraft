@@ -28,8 +28,8 @@ use chart::{chart_delete, chart_set, chart_switch, insert_chart};
 use cond_format::{add_cf, clear_cf, insert_icon, manage_cf};
 use links::{comment, delete_comment, insert_link, open_link, reply_comment, resolve_comment, show_note};
 use objects::{
-    connector_set_end, copy_external_objects, copy_objects, delete_object, duplicate_objects, format_objects, insert_connector, insert_picture,
-    insert_shape, insert_sparkline, move_object, paste_external_objects, paste_objects, set_anchor_mode, shape_set_text,
+    connector_set_end, connector_set_route, copy_external_objects, copy_objects, delete_object, duplicate_objects, format_objects, insert_connector,
+    insert_picture, insert_shape, insert_sparkline, move_object, paste_external_objects, paste_objects, set_anchor_mode, shape_set_text,
 };
 use table::{format_as_table, insert_table, table_convert, table_flag, table_rename, table_style, table_total_fn};
 pub fn specs() -> Vec<CommandSpec> {
@@ -178,6 +178,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id, end: start|end, x?, y? (sheet points), glue?: {id, idx} | null, bend?: 0..1 | null}",
             has_doc,
             connector_set_end
+        ),
+        cmd!(
+            "connector.setRoute",
+            "Connector Route",
+            [],
+            None,
+            "{id, waypoints: [[x, y], …] (sheet points, manual bends)} or {id, reset: true} (automatic side-aware route)",
+            has_doc,
+            connector_set_route
         ),
         cmd!(
             "object.delete",

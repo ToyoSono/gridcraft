@@ -360,9 +360,7 @@ fn paint_preset_or_connector(
             let (bx, by, _, _) = sh.anchor_box(&sp.anchor);
             pos2(r.left() + (q.0 - bx) * z, r.top() + (q.1 - by) * z)
         };
-        let sd = c.start.map_or((0.0, 0.0), |g| preset::site_dir(g.idx));
-        let ed = c.end.map_or((0.0, 0.0), |g| preset::site_dir(g.idx));
-        let route = preset::connector_route(c.kind, s, e, sd, ed, c.bend);
+        let route = sh.connector_route(sp).unwrap_or_else(|| vec![s, e]);
         let pts: Vec<Pos2> = route.iter().map(|&q| to_screen(q)).collect();
         let w = line_width.unwrap_or(2.0 * z);
         let dash = preset::dash_pattern(&sp.format.dash);
@@ -490,7 +488,10 @@ fn paint_connector_handles(app: &SheetApp, p: &Painter, geo: &Geo, sh: &Sheet) {
     let conn_selected = app.selected_objects.iter().any(|o| sh.shapes.iter().any(|s| s.id == o.id && s.is_connector()));
     if app.grid.connector_tool.is_some()
         || conn_selected
-        || matches!(app.grid.drag, crate::grid::Drag::ConnectorEnd { .. } | crate::grid::Drag::ConnectorBend { .. })
+        || matches!(
+            app.grid.drag,
+            crate::grid::Drag::ConnectorEnd { .. } | crate::grid::Drag::ConnectorSegment { .. } | crate::grid::Drag::ConnectorWaypoint { .. }
+        )
     {
         let hover = p.ctx().input(|i| i.pointer.hover_pos()).map(|h| geo.mirror_pos(h));
         let accent = Tokens::get(p.ctx()).accent;
@@ -517,16 +518,22 @@ fn paint_connector_handles(app: &SheetApp, p: &Painter, geo: &Geo, sh: &Sheet) {
                     p.circle_filled(cpos, 5.0, accent);
                     p.circle_stroke(cpos, 5.0, Stroke::new(1.5, Color32::WHITE));
                 }
-                if c.kind == gridcraft_engine::model::ConnectorKind::Elbow {
-                    let sd = c.start.map_or((0.0, 0.0), |g| gridcraft_engine::model::preset::site_dir(g.idx));
-                    let ed = c.end.map_or((0.0, 0.0), |g| gridcraft_engine::model::preset::site_dir(g.idx));
-                    let route = gridcraft_engine::model::preset::connector_route(c.kind, a, b, sd, ed, c.bend);
-                    if route.len() >= 4 {
-                        let m = route[route.len() / 2 - 1];
-                        let n = route[route.len() / 2];
-                        let mid = sheet_to_screen(geo, sh, ((m.0 + n.0) / 2.0, (m.1 + n.1) / 2.0));
+                if c.kind == gridcraft_engine::model::ConnectorKind::Elbow
+                    && let Some(route) = sh.connector_route(sp)
+                {
+                    // Every segment carries a drag handle at its midpoint
+                    // (dragging it moves the segment and makes bends), and
+                    // every bend point a small circle (drag to move,
+                    // double-click to remove).
+                    for seg in route.windows(2) {
+                        let mid = sheet_to_screen(geo, sh, ((seg[0].0 + seg[1].0) / 2.0, (seg[0].1 + seg[1].1) / 2.0));
                         p.rect_filled(Rect::from_center_size(mid, vec2(9.0, 9.0)), 2.0, Color32::WHITE);
                         p.rect_stroke(Rect::from_center_size(mid, vec2(9.0, 9.0)), 2.0, Stroke::new(1.5, accent), StrokeKind::Inside);
+                    }
+                    for q in route.iter().skip(1).take(route.len().saturating_sub(2)) {
+                        let cpos = sheet_to_screen(geo, sh, *q);
+                        p.circle_filled(cpos, 4.0, Color32::WHITE);
+                        p.circle_stroke(cpos, 4.0, Stroke::new(1.5, accent));
                     }
                 }
             }
@@ -974,10 +981,8 @@ pub fn hit(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(ObjRef, Re
         let q = crate::frame::turn(p, r.center(), -s.rotation);
         let hit = if let Some(c) = &s.format.connector {
             // Near the routed line (within 6 px), not just the box.
-            let (a, b) = sh.connector_endpoints(s).unwrap_or(((0.0, 0.0), (0.0, 0.0)));
-            let sd = c.start.map_or((0.0, 0.0), |g| gridcraft_engine::model::preset::site_dir(g.idx));
-            let ed = c.end.map_or((0.0, 0.0), |g| gridcraft_engine::model::preset::site_dir(g.idx));
-            let route = gridcraft_engine::model::preset::connector_route(c.kind, a, b, sd, ed, c.bend);
+            let route = sh.connector_route(s).unwrap_or_default();
+            let _ = c;
             let (bx, by, _, _) = sh.anchor_box(&s.anchor);
             let sp = pos2(bx + (q.x - r.left()) / geo.z.max(0.01), by + (q.y - r.top()) / geo.z.max(0.01));
             route.windows(2).any(|seg| {

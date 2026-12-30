@@ -297,10 +297,8 @@ fn shape_svg(shape: &Shape, wb: &Workbook, w: f32, h: f32) -> String {
         if !shape.format.no_line {
             let color = hex_of(shape.line, wb).unwrap_or_else(|| "#000000".into());
             let width = shape.format.stroke_width_pt().unwrap_or(1.5).clamp(0.1, 100.0);
-            let (s, e) = c.free_endpoints((0.0, 0.0, w, h));
-            let sd = c.start.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx));
-            let ed = c.end.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx));
-            let route = gridcraft_model::preset::connector_route(c.kind, s, e, sd, ed, c.bend);
+            let route = c.local_route((0.0, 0.0, w, h));
+            let (s, e) = (route.first().copied().unwrap_or((0.0, 0.0)), route.last().copied().unwrap_or((w, h)));
             let points: Vec<String> = route.iter().map(|q| format!("{},{}", num(q.0), num(q.1))).collect();
             let dash = gridcraft_model::preset::dash_pattern(&shape.format.dash)
                 .map_or(String::new(), |(a, b)| format!(" stroke-dasharray=\"{},{}\"", num(a), num(b)));
@@ -595,10 +593,8 @@ fn shape_prims(shape: &Shape, wb: &Workbook, rect: Rect, scale: f32) -> Vec<Prim
         }
         let color = line.or(fill).unwrap_or([0, 0, 0, 255]);
         let width = (shape.format.stroke_width_pt().unwrap_or(1.5).clamp(0.1, 100.0) as f32) * scale;
-        let (s, e) = c.free_endpoints((x, y, w, h));
-        let sd = c.start.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx));
-        let ed = c.end.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx));
-        let route = gridcraft_model::preset::connector_route(c.kind, s, e, sd, ed, c.bend);
+        let route = c.local_route((x, y, w, h));
+        let (s, e) = (route.first().copied().unwrap_or((x, y)), route.last().copied().unwrap_or((x + w, y + h)));
         let mut prims = vec![Prim::Line {
             pts: route.iter().map(|q| [q.0, q.1]).collect(),
             color,

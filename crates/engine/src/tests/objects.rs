@@ -3065,3 +3065,44 @@ fn preset_shapes_and_glued_connector_follow_move_and_detach_on_delete() {
     let sh = sheet(&s, 0);
     assert_eq!(sh.connector_endpoints(sh.shapes.iter().find(|x| x.id == c).unwrap()).unwrap().1, (500.0, 400.0));
 }
+
+#[test]
+fn connector_route_loops_around_and_manual_bends_follow_shape_moves() {
+    let mut s = s();
+    let a = id_of(&s.execute("insert.shape", json!({"preset": "rect", "at": "C2", "width": 120, "height": 60})).unwrap(), "shape");
+    let b = id_of(&s.execute("insert.shape", json!({"preset": "rect", "at": "C10", "width": 120, "height": 60})).unwrap(), "shape");
+    // Bottom of the lower box into the top of the upper: loops around the side.
+    let c = id_of(
+        &s.execute("insert.connector", json!({"type": "elbow", "start": {"id": b, "idx": 2}, "end": {"id": a, "idx": 0}})).unwrap(),
+        "connector",
+    );
+    let sh = sheet(&s, 0);
+    let conn = sh.shapes.iter().find(|x| x.id == c).unwrap();
+    let route = sh.connector_route(conn).unwrap();
+    let left = sh.anchor_box(&sh.shapes.iter().find(|x| x.id == a).unwrap().anchor).0;
+    assert!(route.iter().any(|p| p.0 < left), "loops around: {route:?}");
+    for w in route.windows(2) {
+        assert!((w[0].0 - w[1].0).abs() < 0.01 || (w[0].1 - w[1].1).abs() < 0.01, "orthogonal: {route:?}");
+    }
+    // Manual bends persist and shift when a glued shape moves.
+    s.execute("connector.setRoute", json!({"id": c, "waypoints": [[60.0, 300.0], [60.0, 60.0]]})).unwrap();
+    let sh = sheet(&s, 0);
+    let conn = sh.shapes.iter().find(|x| x.id == c).unwrap();
+    assert_eq!(conn.format.connector.as_ref().unwrap().waypoints.len(), 2);
+    let route = sh.connector_route(conn).unwrap();
+    assert!(route.iter().any(|p| (p.0 - 60.0).abs() < 0.01), "manual bend kept: {route:?}");
+    s.execute("object.move", json!({"kind": "shape", "id": b, "at": "E10"})).unwrap();
+    let sh = sheet(&s, 0);
+    let conn = sh.shapes.iter().find(|x| x.id == c).unwrap();
+    assert_eq!(sh.connector_endpoints(conn).unwrap().0, sh.site_pos(b, 2).unwrap());
+    assert_eq!(conn.format.connector.as_ref().unwrap().waypoints.len(), 2, "bends survive the move");
+    // Reset returns to the automatic route; reattaching also clears bends.
+    s.execute("connector.setRoute", json!({"id": c, "reset": true})).unwrap();
+    let sh = sheet(&s, 0);
+    assert!(sh.shapes.iter().find(|x| x.id == c).unwrap().format.connector.as_ref().unwrap().waypoints.is_empty());
+    s.execute("connector.setRoute", json!({"id": c, "waypoints": [[60.0, 300.0]]})).unwrap();
+    s.execute("connector.setEnd", json!({"id": c, "end": "end", "glue": {"id": a, "idx": 1}})).unwrap();
+    let sh = sheet(&s, 0);
+    assert!(sh.shapes.iter().find(|x| x.id == c).unwrap().format.connector.as_ref().unwrap().waypoints.is_empty(), "reattach clears bends");
+    assert!(s.execute("connector.setRoute", json!({"id": c, "waypoints": "nope"})).is_err());
+}

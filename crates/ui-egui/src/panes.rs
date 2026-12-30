@@ -868,6 +868,10 @@ fn format_object(app: &mut SheetApp, ui: &mut Ui) {
                 };
                 ui.label(format!("Start: {} · End: {}", glued(c.start), glued(c.end)));
                 ui.label("Drag an endpoint on the sheet to reattach or detach it.");
+                ui.label("Drag a segment to move it and add bends; drag a bend point to move it, double-click it to remove it.");
+                if ui.button("Reset route").clicked() {
+                    run(app, one("resetRoute", json!(true)));
+                }
             }
         });
     }

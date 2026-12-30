@@ -318,8 +318,168 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(
             }
         }
     }
-    sheet.sync_connectors();
+    reconstruct_connector_routes(sheet);
     Ok(())
+}
+
+/// Reconstruct elbow/curved routes from preset + adjustments + flips +
+/// rotation inside the placement box. Simple routes that match the
+/// automatic side-aware route stay automatic (they reroute when a glued
+/// shape moves); bentConnector4/5 and differing routes become manual
+/// waypoints so the file's bends survive.
+fn reconstruct_connector_routes(sheet: &mut Sheet) {
+    type Reconstructed = (u32, Vec<(f32, f32)>, u32);
+    let mut reconstructed: Vec<Reconstructed> = Vec::new();
+    for sh in &sheet.shapes {
+        let Some(c) = &sh.format.connector else { continue };
+        if c.kind == ConnectorKind::Straight {
+            continue;
+        }
+        let units = connector_preset_units(&sh.format.preset, &sh.format.adj);
+        let pts = connector_units_to_sheet(&units, sheet.anchor_box(&sh.anchor), c.flip_h, c.flip_v, sh.rotation);
+        let segments = sh.format.preset.chars().last().and_then(|ch| ch.to_digit(10)).unwrap_or(3);
+        reconstructed.push((sh.id, pts, segments));
+    }
+    for sh in &mut sheet.shapes {
+        if sh.format.connector.is_some() {
+            sh.rotation = 0.0;
+        }
+    }
+    sheet.sync_connectors();
+    let mut changed = false;
+    for (id, pts, segments) in reconstructed {
+        let Some(sh) = sheet.shapes.iter().find(|x| x.id == id) else { continue };
+        let auto = sheet.connector_route(sh).unwrap_or_default();
+        let auto_interior: Vec<(f32, f32)> = if auto.len() > 2 { auto[1..auto.len() - 1].to_vec() } else { Vec::new() };
+        let differs =
+            pts.len() != auto_interior.len() || pts.iter().zip(&auto_interior).any(|(a, b)| (a.0 - b.0).abs() > 3.0 || (a.1 - b.1).abs() > 3.0);
+        if segments >= 4 || differs {
+            let (s, e) = sheet.connector_endpoints(sh).unwrap_or(((0.0, 0.0), (0.0, 0.0)));
+            let mut waypoints: Vec<(f32, f32)> = Vec::new();
+            for q in pts {
+                let near = |u: (f32, f32)| (q.0 - u.0).abs() < 0.5 && (q.1 - u.1).abs() < 0.5;
+                if !near(s) && !near(e) && !waypoints.last().is_some_and(|last| near(*last)) {
+                    waypoints.push(q);
+                }
+            }
+            if let Some(sh) = sheet.shapes.iter_mut().find(|x| x.id == id)
+                && let Some(c) = &mut sh.format.connector
+            {
+                c.waypoints = waypoints;
+                c.bend = None;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        sheet.sync_connectors();
+    }
+}
+
+/// Interior unit points of a bent/curved connector preset, from its
+/// adjustment values (defaults 0.5). Segment counts 2..=5.
+fn connector_preset_units(prst: &str, adj: &[f64]) -> Vec<(f32, f32)> {
+    let a = |i: usize| adj.get(i).copied().unwrap_or(0.5) as f32;
+    let n: u32 = prst.chars().last().and_then(|c| c.to_digit(10)).unwrap_or(3);
+    match n {
+        2 => vec![(1.0, 0.0)],
+        4 => vec![(a(0), 0.0), (a(0), a(1)), (1.0, a(1))],
+        5 => vec![(a(0), 0.0), (a(0), a(1)), (a(2), a(1)), (a(2), 1.0)],
+        _ => vec![(a(0), 0.0), (a(0), 1.0)],
+    }
+}
+
+/// Maps preset unit points into sheet points inside placement box
+/// (x, y, w, h), honouring flips and rotation (0/90/180/270 for connectors).
+fn connector_units_to_sheet(units: &[(f32, f32)], bx: (f32, f32, f32, f32), flip_h: bool, flip_v: bool, rotation: f32) -> Vec<(f32, f32)> {
+    let rot = rotation.rem_euclid(360.0);
+    let (lw, lh) = if (rot - 90.0).abs() < 1.0 || (rot - 270.0).abs() < 1.0 { (bx.3, bx.2) } else { (bx.2, bx.3) };
+    let (cx, cy) = (bx.0 + bx.2 / 2.0, bx.1 + bx.3 / 2.0);
+    let a = rot.to_radians();
+    units
+        .iter()
+        .map(|(ux, uy)| {
+            let px = if flip_h { lw * (1.0 - ux) } else { lw * ux };
+            let py = if flip_v { lh * (1.0 - uy) } else { lh * uy };
+            let (dx, dy) = (px - lw / 2.0, py - lh / 2.0);
+            (cx + dx * a.cos() - dy * a.sin(), cy + dx * a.sin() + dy * a.cos())
+        })
+        .collect()
+}
+
+/// The XLSX form of a connector route: preset name, adjustment values,
+/// flips and rotation. The preset's interior points land on the route
+/// inside its bounding box; its corners sit at the box corners nearest the
+/// endpoints, so Excel shows the same bends with the glued ends snapped to
+/// their sites. Routes over five segments keep the first/last bends.
+fn connector_xlsx_form(kind: ConnectorKind, route: &[(f32, f32)], bx: (f32, f32, f32, f32)) -> (String, Vec<f64>, bool, bool, f32) {
+    let straight = (
+        "straightConnector1".to_string(),
+        Vec::new(),
+        route.last().is_some_and(|e| e.0 < route[0].0),
+        route.last().is_some_and(|e| e.1 < route[0].1),
+        0.0,
+    );
+    if kind == ConnectorKind::Straight || route.len() < 2 {
+        return straight;
+    }
+    if route.len() == 2 {
+        // An elbow/curved connector whose route happens to be straight still
+        // writes as bent/curvedConnector3, so Excel keeps it an elbow.
+        let d = (route[1].0 - route[0].0, route[1].1 - route[0].1);
+        let rotation = if d.0.abs() >= d.1.abs() {
+            if d.0 >= 0.0 { 0.0 } else { 180.0 }
+        } else if d.1 >= 0.0 {
+            90.0
+        } else {
+            270.0
+        };
+        let name = if kind == ConnectorKind::Curved { "curvedConnector3" } else { "bentConnector3" };
+        return (name.to_string(), vec![0.5], false, false, rotation);
+    }
+    // Interior points, capped at the four a bentConnector5 can hold.
+    let interior: Vec<(f32, f32)> = if route.len() - 2 <= 4 {
+        route[1..route.len() - 1].to_vec()
+    } else {
+        vec![route[1], route[2], route[route.len() - 3], route[route.len() - 2]]
+    };
+    let segments = interior.len() + 1;
+    let name = format!("{}{}", if kind == ConnectorKind::Curved { "curvedConnector" } else { "bentConnector" }, segments.clamp(2, 5));
+    // Rotation from the first segment's direction; flips from where the end
+    // lies relative to the start in that frame.
+    let d = (route[1].0 - route[0].0, route[1].1 - route[0].1);
+    let u = if d.0.abs() >= d.1.abs() { (d.0.signum(), 0.0) } else { (0.0, d.1.signum()) };
+    let u = if u == (0.0, 0.0) { (1.0, 0.0) } else { u };
+    let rotation: f32 = match u {
+        (1.0, 0.0) => 0.0,
+        (0.0, 1.0) => 90.0,
+        (-1.0, 0.0) => 180.0,
+        _ => 270.0,
+    };
+    let v = (-u.1, u.0);
+    let end_rel = (route[route.len() - 1].0 - route[0].0, route[route.len() - 1].1 - route[0].1);
+    let flip_h = end_rel.0 * u.0 + end_rel.1 * u.1 < 0.0;
+    let flip_v = end_rel.0 * v.0 + end_rel.1 * v.1 < 0.0;
+    // Route points in preset unit coordinates (inverse of the reader map).
+    let rot = rotation.to_radians();
+    let (lw, lh) = if rotation == 90.0 || rotation == 270.0 { (bx.3, bx.2) } else { (bx.2, bx.3) };
+    let (cx, cy) = (bx.0 + bx.2 / 2.0, bx.1 + bx.3 / 2.0);
+    let unit = |q: (f32, f32)| {
+        let (dx, dy) = (q.0 - cx, q.1 - cy);
+        let px = dx * rot.cos() + dy * rot.sin() + lw / 2.0;
+        let py = -dx * rot.sin() + dy * rot.cos() + lh / 2.0;
+        let ux = if lw.abs() > 0.001 { px / lw } else { 0.5 };
+        let uy = if lh.abs() > 0.001 { py / lh } else { 0.5 };
+        (if flip_h { 1.0 - ux } else { ux }, if flip_v { 1.0 - uy } else { uy })
+    };
+    let units: Vec<(f32, f32)> = interior.iter().map(|q| unit(*q)).collect();
+    let adj: Vec<f64> = match segments {
+        2 => Vec::new(),
+        4 => vec![f64::from(units[0].0), f64::from(units[1].1)],
+        5 => vec![f64::from(units[0].0), f64::from(units[1].1), f64::from(units[2].0)],
+        _ => vec![f64::from(units[0].0)],
+    };
+    (name, adj, flip_h, flip_v, rotation)
 }
 
 fn read_shape(obj: &El, anchor: Anchor, theme: Option<&OutlineTheme>) -> Option<Shape> {
@@ -450,8 +610,10 @@ fn read_shape(obj: &El, anchor: Anchor, theme: Option<&OutlineTheme>) -> Option<
             flip_v: xfrm.is_some_and(|x| x.flag("flipV", false)),
             head_start: head("headEnd"),
             head_end: head("tailEnd"),
-            bend: format.adj.first().map(|v| *v as f32),
+            bend: None,
+            ..Default::default()
         });
+        format.preset = prst.to_string();
     }
     let rotation = sp
         .child("xfrm")
@@ -861,7 +1023,7 @@ pub fn write_drawing(sheet: &Sheet, theme: &Theme, objs: &[Obj<'_>]) -> String {
                     xml
                 } else {
                     let mut s = String::new();
-                    write_plain_shape(&mut s, sh, id, name, theme);
+                    write_plain_shape(&mut s, sh, id, name, theme, sheet.connector_route(sh));
                     s
                 };
                 if let Some(object) = parse_craft_fragment(&xml) {
@@ -910,7 +1072,7 @@ fn write_shape_line(s: &mut String, sh: &Shape, theme: &Theme) {
     }
 }
 
-fn write_plain_shape(s: &mut String, sh: &Shape, id: u64, name: usize, theme: &Theme) {
+fn write_plain_shape(s: &mut String, sh: &Shape, id: u64, name: usize, theme: &Theme, route: Option<Vec<(f32, f32)>>) {
     let (prst, tx) = match sh.kind {
         ShapeKind::Rectangle => ("rect", false),
         ShapeKind::RoundedRectangle => ("roundRect", false),
@@ -922,14 +1084,61 @@ fn write_plain_shape(s: &mut String, sh: &Shape, id: u64, name: usize, theme: &T
         ShapeKind::Icon | ShapeKind::Ink => ("rect", false),
         ShapeKind::Connector => (sh.format.connector.as_ref().map_or("straightConnector1", |c| c.kind.prst()), false),
     };
-    let prst = if sh.format.preset.is_empty() { prst } else { sh.format.preset.as_str() };
+    let prst = if sh.format.preset.is_empty() || sh.format.connector.is_some() { prst } else { sh.format.preset.as_str() };
     let shape_name = if sh.format.name.trim().is_empty() { format!("Shape {name}") } else { sh.format.name.clone() };
-    let av = if sh.format.adj.is_empty() {
+    // A connector's preset/adjustments/flips/rotation come from its route:
+    // bentConnector2..5 (or curved) with adj values placing the bends.
+    let conn_form = sh.format.connector.as_ref().map(|c| {
+        let bx = (
+            route.as_ref().map_or(0.0, |r| r.iter().map(|q| q.0).fold(f32::INFINITY, f32::min)),
+            route.as_ref().map_or(0.0, |r| r.iter().map(|q| q.1).fold(f32::INFINITY, f32::min)),
+            sh.anchor.width,
+            sh.anchor.height,
+        );
+        let fallback;
+        let route = match &route {
+            Some(r) if r.len() >= 2 => r,
+            _ => {
+                fallback = c.local_route(bx);
+                &fallback
+            }
+        };
+        // Curved routes are sampled; their bends are the waypoints (or the
+        // stub points), routed as an elbow for preset purposes.
+        let bend_route;
+        let route = if c.kind == ConnectorKind::Curved {
+            bend_route = gridcraft_model::preset::connector_route_full(gridcraft_model::preset::RouteSpec {
+                kind: ConnectorKind::Elbow,
+                s: route[0],
+                e: route[route.len() - 1],
+                sd: c.start.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx)),
+                ed: c.end.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx)),
+                bend: c.bend,
+                waypoints: &c.waypoints,
+                bounds: [None, None],
+            });
+            &bend_route
+        } else {
+            route
+        };
+        connector_xlsx_form(c.kind, route, bx)
+    });
+    let prst_owned;
+    let prst = match &conn_form {
+        Some((name, ..)) => {
+            prst_owned = name.clone();
+            prst_owned.as_str()
+        }
+        None => prst,
+    };
+    let adj_values: &[f64] = match &conn_form {
+        Some((_, adj, ..)) => adj,
+        None => &sh.format.adj,
+    };
+    let av = if adj_values.is_empty() {
         "<a:avLst/>".to_string()
     } else {
-        let gds: String = sh
-            .format
-            .adj
+        let gds: String = adj_values
             .iter()
             .enumerate()
             .map(|(i, v)| format!("<a:gd name=\"adj{}\" fmla=\"val {}\"/>", i + 1, (v * 100000.0).round() as i64))
@@ -943,8 +1152,9 @@ fn write_plain_shape(s: &mut String, sh: &Shape, id: u64, name: usize, theme: &T
             Some(g) => format!("<a:{tag} id=\"{}\" idx=\"{}\"/>", u64::from(g.id) + 1, g.idx),
             None => String::new(),
         };
-        let flips = format!("{}{}", if c.flip_h { " flipH=\"1\"" } else { "" }, if c.flip_v { " flipV=\"1\"" } else { "" });
-        let xfrm = xfrm_rot(&sh.anchor, "a:xfrm", sh.rotation).replacen("<a:xfrm", &format!("<a:xfrm{flips}"), 1);
+        let (_, _, flip_h, flip_v, rotation) = conn_form.clone().unwrap_or_else(|| (String::new(), Vec::new(), c.flip_h, c.flip_v, sh.rotation));
+        let flips = format!("{}{}", if flip_h { " flipH=\"1\"" } else { "" }, if flip_v { " flipV=\"1\"" } else { "" });
+        let xfrm = xfrm_rot(&sh.anchor, "a:xfrm", rotation).replacen("<a:xfrm", &format!("<a:xfrm{flips}"), 1);
         let _ = write!(
             s,
             "<xdr:cxnSp macro=\"\"><xdr:nvCxnSpPr><xdr:cNvPr id=\"{id}\" name=\"{}\"/><xdr:cNvCxnSpPr>{}{}</xdr:cNvCxnSpPr></xdr:nvCxnSpPr><xdr:spPr>{xfrm}<a:prstGeom prst=\"{prst}\">{av}</a:prstGeom>",
