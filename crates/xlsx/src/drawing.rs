@@ -409,79 +409,134 @@ fn connector_units_to_sheet(units: &[(f32, f32)], bx: (f32, f32, f32, f32), flip
         .collect()
 }
 
-/// The XLSX form of a connector route: preset name, adjustment values,
-/// flips and rotation. The preset's interior points land on the route
-/// inside its bounding box; its corners sit at the box corners nearest the
-/// endpoints, so Excel shows the same bends with the glued ends snapped to
-/// their sites. Routes over five segments keep the first/last bends.
-fn connector_xlsx_form(kind: ConnectorKind, route: &[(f32, f32)], bx: (f32, f32, f32, f32)) -> (String, Vec<f64>, bool, bool, f32) {
-    let straight = (
-        "straightConnector1".to_string(),
-        Vec::new(),
-        route.last().is_some_and(|e| e.0 < route[0].0),
-        route.last().is_some_and(|e| e.1 < route[0].1),
-        0.0,
-    );
-    if kind == ConnectorKind::Straight || route.len() < 2 {
-        return straight;
-    }
-    if route.len() == 2 {
-        // An elbow/curved connector whose route happens to be straight still
-        // writes as bent/curvedConnector3, so Excel keeps it an elbow.
-        let d = (route[1].0 - route[0].0, route[1].1 - route[0].1);
-        let rotation = if d.0.abs() >= d.1.abs() {
-            if d.0 >= 0.0 { 0.0 } else { 180.0 }
-        } else if d.1 >= 0.0 {
-            90.0
-        } else {
-            270.0
+/// The XLSX form of a connector route, as Excel stores it: the frame is
+/// the box from the start point to the end point (so the preset's corners
+/// land on the glued sites), mirrored by `flipH`/`flipV` when the end lies
+/// west/north of the start and turned by `rot` 90/270 when the route
+/// leaves vertically (the preset's first segment is horizontal in its own
+/// frame). Bend positions are adjustment ratios in that frame, so a route
+/// that loops outside the endpoint box takes adj values below 0 or above
+/// 100000, exactly as a segment dragged past an end does in Excel. The
+/// earlier form framed the whole route's bounding box and rotated by the
+/// first segment's direction (180 included); the preset corners then sat
+/// at the route box's corners, away from the sites, and Excel drew the
+/// connector ending in empty space instead of snapping it to the glue.
+struct ConnectorForm {
+    name: String,
+    adj: Vec<f64>,
+    flip_h: bool,
+    flip_v: bool,
+    rotation: f32,
+    /// Placed frame in sheet points (x, y, w, h): the two-cell anchor.
+    placed: (f32, f32, f32, f32),
+    /// `a:off` in sheet points (the unrotated frame's top-left).
+    off: (f32, f32),
+    /// `a:ext` in sheet points (the unrotated frame's size; swapped
+    /// against `placed` for a quarter turn).
+    ext: (f32, f32),
+}
+
+fn connector_xlsx_form(kind: ConnectorKind, route: &[(f32, f32)]) -> ConnectorForm {
+    let s = route[0];
+    let e = route[route.len() - 1];
+    let (dx, dy) = (e.0 - s.0, e.1 - s.1);
+    if kind == ConnectorKind::Straight {
+        let placed = (s.0.min(e.0), s.1.min(e.1), dx.abs(), dy.abs());
+        return ConnectorForm {
+            name: "straightConnector1".to_string(),
+            adj: Vec::new(),
+            flip_h: dx < 0.0,
+            flip_v: dy < 0.0,
+            rotation: 0.0,
+            placed,
+            off: (placed.0, placed.1),
+            ext: (placed.2, placed.3),
         };
-        let name = if kind == ConnectorKind::Curved { "curvedConnector3" } else { "bentConnector3" };
-        return (name.to_string(), vec![0.5], false, false, rotation);
     }
-    // Interior points, capped at the four a bentConnector5 can hold.
-    let interior: Vec<(f32, f32)> = if route.len() - 2 <= 4 {
-        route[1..route.len() - 1].to_vec()
+    // A frame axis with no span (ends level on it) gets a sliver, so a
+    // bend off that axis still has a finite adj ratio; the end corner
+    // then sits a sliver from its site and the glue snaps it.
+    const SLIVER: f32 = 0.25;
+    let pw = dx.abs().max(SLIVER);
+    let ph = dy.abs().max(SLIVER);
+    let placed = (s.0.min(e.0), s.1.min(e.1), pw, ph);
+    let first = if route.len() > 2 { (route[1].0 - s.0, route[1].1 - s.1) } else { (dx, dy) };
+    let vertical_first = first.1.abs() > first.0.abs();
+    let rotation: f32 = if !vertical_first {
+        0.0
+    } else if first.1 >= 0.0 {
+        90.0
     } else {
-        vec![route[1], route[2], route[route.len() - 3], route[route.len() - 2]]
+        270.0
     };
-    let segments = interior.len() + 1;
-    let name = format!("{}{}", if kind == ConnectorKind::Curved { "curvedConnector" } else { "bentConnector" }, segments.clamp(2, 5));
-    // Rotation from the first segment's direction; flips from where the end
-    // lies relative to the start in that frame.
-    let d = (route[1].0 - route[0].0, route[1].1 - route[0].1);
-    let u = if d.0.abs() >= d.1.abs() { (d.0.signum(), 0.0) } else { (0.0, d.1.signum()) };
-    let u = if u == (0.0, 0.0) { (1.0, 0.0) } else { u };
-    let rotation: f32 = match u {
-        (1.0, 0.0) => 0.0,
-        (0.0, 1.0) => 90.0,
-        (-1.0, 0.0) => 180.0,
-        _ => 270.0,
+    // Sheet point to preset unit coordinates (inverse of the reader map):
+    // normalise into the placed frame, undo the quarter turn, then undo
+    // the flips. The flips are chosen so the start lands on unit (0, 0)
+    // and the end on (1, 1).
+    let unrotated = |q: (f32, f32)| {
+        let (x, y) = ((q.0 - placed.0) / pw, (q.1 - placed.1) / ph);
+        match rotation {
+            90.0 => (y, 1.0 - x),
+            270.0 => (1.0 - y, x),
+            _ => (x, y),
+        }
     };
-    let v = (-u.1, u.0);
-    let end_rel = (route[route.len() - 1].0 - route[0].0, route[route.len() - 1].1 - route[0].1);
-    let flip_h = end_rel.0 * u.0 + end_rel.1 * u.1 < 0.0;
-    let flip_v = end_rel.0 * v.0 + end_rel.1 * v.1 < 0.0;
-    // Route points in preset unit coordinates (inverse of the reader map).
-    let rot = rotation.to_radians();
-    let (lw, lh) = if rotation == 90.0 || rotation == 270.0 { (bx.3, bx.2) } else { (bx.2, bx.3) };
-    let (cx, cy) = (bx.0 + bx.2 / 2.0, bx.1 + bx.3 / 2.0);
+    let (flip_h, flip_v) = if rotation == 0.0 {
+        (dx < 0.0, dy < 0.0)
+    } else {
+        let (a, b) = unrotated(s);
+        (a > 0.5, b > 0.5)
+    };
     let unit = |q: (f32, f32)| {
-        let (dx, dy) = (q.0 - cx, q.1 - cy);
-        let px = dx * rot.cos() + dy * rot.sin() + lw / 2.0;
-        let py = -dx * rot.sin() + dy * rot.cos() + lh / 2.0;
-        let ux = if lw.abs() > 0.001 { px / lw } else { 0.5 };
-        let uy = if lh.abs() > 0.001 { py / lh } else { 0.5 };
-        (if flip_h { 1.0 - ux } else { ux }, if flip_v { 1.0 - uy } else { uy })
+        let (a, b) = unrotated(q);
+        (if flip_h { 1.0 - a } else { a }, if flip_v { 1.0 - b } else { b })
     };
-    let units: Vec<(f32, f32)> = interior.iter().map(|q| unit(*q)).collect();
-    let adj: Vec<f64> = match segments {
-        2 => Vec::new(),
-        4 => vec![f64::from(units[0].0), f64::from(units[1].1)],
-        5 => vec![f64::from(units[0].0), f64::from(units[1].1), f64::from(units[2].0)],
-        _ => vec![f64::from(units[0].0)],
+    let prefix = if kind == ConnectorKind::Curved { "curvedConnector" } else { "bentConnector" };
+    let (name, adj) = if route.len() == 2 {
+        // An elbow/curved connector whose route happens to be straight
+        // still writes as bent/curvedConnector3, so Excel keeps it an elbow.
+        (format!("{prefix}3"), vec![0.5])
+    } else {
+        // Interior points, capped at the four a bentConnector5 can hold.
+        let interior: Vec<(f32, f32)> = if route.len() - 2 <= 4 {
+            route[1..route.len() - 1].to_vec()
+        } else {
+            vec![route[1], route[2], route[route.len() - 3], route[route.len() - 2]]
+        };
+        let segments = interior.len() + 1;
+        let units: Vec<(f32, f32)> = interior.iter().map(|q| unit(*q)).collect();
+        let adj: Vec<f64> = match segments {
+            2 => Vec::new(),
+            4 => vec![f64::from(units[0].0), f64::from(units[1].1)],
+            5 => vec![f64::from(units[0].0), f64::from(units[1].1), f64::from(units[2].0)],
+            _ => vec![f64::from(units[0].0)],
+        };
+        (format!("{prefix}{}", segments.clamp(2, 5)), adj)
     };
-    (name, adj, flip_h, flip_v, rotation)
+    let (off, ext) =
+        if rotation == 0.0 { ((placed.0, placed.1), (pw, ph)) } else { ((placed.0 + pw / 2.0 - ph / 2.0, placed.1 + ph / 2.0 - pw / 2.0), (ph, pw)) };
+    ConnectorForm { name, adj, flip_h, flip_v, rotation, placed, off, ext }
+}
+
+/// The XLSX form for a connector shape and its route. Curved routes are
+/// sampled; their bends are the waypoints (or the stub points), routed as
+/// an elbow for preset purposes.
+fn connector_form_for(c: &Connector, route: &[(f32, f32)]) -> ConnectorForm {
+    if c.kind == ConnectorKind::Curved && route.len() >= 2 {
+        let bend_route = gridcraft_model::preset::connector_route_full(gridcraft_model::preset::RouteSpec {
+            kind: ConnectorKind::Elbow,
+            s: route[0],
+            e: route[route.len() - 1],
+            sd: c.start.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx)),
+            ed: c.end.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx)),
+            bend: c.bend,
+            waypoints: &c.waypoints,
+            bounds: [None, None],
+        });
+        connector_xlsx_form(c.kind, &bend_route)
+    } else {
+        connector_xlsx_form(c.kind, route)
+    }
 }
 
 fn read_shape(obj: &El, anchor: Anchor, theme: Option<&OutlineTheme>) -> Option<Shape> {
@@ -1020,12 +1075,25 @@ pub fn write_drawing(sheet: &Sheet, theme: &Theme, objs: &[Obj<'_>]) -> String {
                 }
             }
             Obj::Shape(sh) => {
-                let placement = to_placement(sheet, &sh.anchor);
-                let xml = if let Some(xml) = ink::write(sh, theme, id, name) {
+                let route = sheet.connector_route(sh);
+                let ink_xml = ink::write(sh, theme, id, name);
+                // A connector anchors on its endpoint-to-endpoint frame,
+                // not the route bounding box its model anchor holds, so
+                // the anchor, `a:off`/`a:ext` and the preset corners all
+                // agree on where the glued ends are.
+                let placement = match (&ink_xml, &sh.format.connector, &route) {
+                    (None, Some(c), Some(r)) if r.len() >= 2 => {
+                        let mut a = sh.anchor;
+                        sheet.set_anchor_box(&mut a, connector_form_for(c, r).placed);
+                        to_placement(sheet, &a)
+                    }
+                    _ => to_placement(sheet, &sh.anchor),
+                };
+                let xml = if let Some(xml) = ink_xml {
                     xml
                 } else {
                     let mut s = String::new();
-                    write_plain_shape(&mut s, sh, id, name, theme, sheet.connector_route(sh));
+                    write_plain_shape(&mut s, sh, id, name, theme, route);
                     s
                 };
                 if let Some(object) = parse_craft_fragment(&xml) {
@@ -1088,53 +1156,29 @@ fn write_plain_shape(s: &mut String, sh: &Shape, id: u64, name: usize, theme: &T
     };
     let prst = if sh.format.preset.is_empty() || sh.format.connector.is_some() { prst } else { sh.format.preset.as_str() };
     let shape_name = if sh.format.name.trim().is_empty() { format!("Shape {name}") } else { sh.format.name.clone() };
-    // A connector's preset/adjustments/flips/rotation come from its route:
-    // bentConnector2..5 (or curved) with adj values placing the bends.
+    // A connector's preset/adjustments/flips/rotation come from its route,
+    // framed endpoint-to-endpoint as Excel stores it.
     let conn_form = sh.format.connector.as_ref().map(|c| {
-        let bx = (
-            route.as_ref().map_or(0.0, |r| r.iter().map(|q| q.0).fold(f32::INFINITY, f32::min)),
-            route.as_ref().map_or(0.0, |r| r.iter().map(|q| q.1).fold(f32::INFINITY, f32::min)),
-            sh.anchor.width,
-            sh.anchor.height,
-        );
         let fallback;
         let route = match &route {
             Some(r) if r.len() >= 2 => r,
             _ => {
-                fallback = c.local_route(bx);
+                fallback = c.local_route((0.0, 0.0, sh.anchor.width, sh.anchor.height));
                 &fallback
             }
         };
-        // Curved routes are sampled; their bends are the waypoints (or the
-        // stub points), routed as an elbow for preset purposes.
-        let bend_route;
-        let route = if c.kind == ConnectorKind::Curved {
-            bend_route = gridcraft_model::preset::connector_route_full(gridcraft_model::preset::RouteSpec {
-                kind: ConnectorKind::Elbow,
-                s: route[0],
-                e: route[route.len() - 1],
-                sd: c.start.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx)),
-                ed: c.end.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx)),
-                bend: c.bend,
-                waypoints: &c.waypoints,
-                bounds: [None, None],
-            });
-            &bend_route
-        } else {
-            route
-        };
-        connector_xlsx_form(c.kind, route, bx)
+        connector_form_for(c, route)
     });
     let prst_owned;
     let prst = match &conn_form {
-        Some((name, ..)) => {
-            prst_owned = name.clone();
+        Some(form) => {
+            prst_owned = form.name.clone();
             prst_owned.as_str()
         }
         None => prst,
     };
     let adj_values: &[f64] = match &conn_form {
-        Some((_, adj, ..)) => adj,
+        Some(form) => &form.adj,
         None => &sh.format.adj,
     };
     let av = if adj_values.is_empty() {
@@ -1154,9 +1198,25 @@ fn write_plain_shape(s: &mut String, sh: &Shape, id: u64, name: usize, theme: &T
             Some(g) => format!("<a:{tag} id=\"{}\" idx=\"{}\"/>", u64::from(g.id) + 1, g.idx),
             None => String::new(),
         };
-        let (_, _, flip_h, flip_v, rotation) = conn_form.clone().unwrap_or_else(|| (String::new(), Vec::new(), c.flip_h, c.flip_v, sh.rotation));
-        let flips = format!("{}{}", if flip_h { " flipH=\"1\"" } else { "" }, if flip_v { " flipV=\"1\"" } else { "" });
-        let xfrm = xfrm_rot(&sh.anchor, "a:xfrm", rotation).replacen("<a:xfrm", &format!("<a:xfrm{flips}"), 1);
+        // `a:off`/`a:ext` name the same endpoint frame the anchor does
+        // (a real position, not 0,0), so every reader that trusts the
+        // transform over the anchor still lands the ends on their sites.
+        let emu = |v: f32| (f64::from(v) * EMU_PER_PX).round() as i64;
+        let xfrm = match &conn_form {
+            Some(form) => {
+                let flips = format!("{}{}", if form.flip_h { " flipH=\"1\"" } else { "" }, if form.flip_v { " flipV=\"1\"" } else { "" });
+                let rot = (f64::from(form.rotation.rem_euclid(360.0)) * 60000.0).round() as i64;
+                let rot = if rot > 0 { format!(" rot=\"{rot}\"") } else { String::new() };
+                format!(
+                    "<a:xfrm{flips}{rot}><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm>",
+                    emu(form.off.0),
+                    emu(form.off.1),
+                    emu(form.ext.0.max(0.0)),
+                    emu(form.ext.1.max(0.0))
+                )
+            }
+            None => xfrm_rot(&sh.anchor, "a:xfrm", sh.rotation),
+        };
         let _ = write!(
             s,
             "<xdr:cxnSp macro=\"\"><xdr:nvCxnSpPr><xdr:cNvPr id=\"{id}\" name=\"{}\"/><xdr:cNvCxnSpPr>{}{}</xdr:cNvCxnSpPr></xdr:nvCxnSpPr><xdr:spPr>{xfrm}<a:prstGeom prst=\"{prst}\">{av}</a:prstGeom>",
