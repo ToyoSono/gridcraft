@@ -146,3 +146,138 @@ fn loop_around_and_manual_bends_round_trip_as_bent_connector5() {
         sh.connector_route(manual)
     );
 }
+
+fn drawing_xml(bytes: &[u8]) -> String {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut drawing = String::new();
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).unwrap();
+        if f.name().is_ok_and(|n| n.contains("drawings/drawing")) {
+            use std::io::Read as _;
+            f.read_to_string(&mut drawing).unwrap();
+        }
+    }
+    drawing
+}
+
+/// Toyohide's figure (2026-12-30): two stacked boxes, one elbow looping
+/// from the upper box's left side around to the lower box's right side,
+/// one from the lower box's left side up into the upper box's bottom.
+/// Excel drew both ending in empty space because the connector frame was
+/// the route's bounding box (preset corners away from the glued sites)
+/// with a 180-degree rotation; the frame must be endpoint-to-endpoint,
+/// with adj ratios outside 0..100000 for the parts of the route outside
+/// that box.
+#[test]
+fn loop_around_connectors_frame_endpoint_to_endpoint_for_excel() {
+    let mut wb = Workbook::new();
+    let sh = std::sync::Arc::make_mut(&mut wb.sheets[0]);
+    sh.shapes.push(shape(5, "rect", "C2", "Upper"));
+    sh.shapes.push(shape(6, "rect", "C10", "Lower"));
+    let mut left = shape(8, "", "C4", "");
+    left.kind = ShapeKind::Connector;
+    left.format.connector = Some(Connector {
+        kind: ConnectorKind::Elbow,
+        start: Some(Glue { id: 5, idx: 1 }),
+        end: Some(Glue { id: 6, idx: 3 }),
+        head_end: ArrowHead::Triangle,
+        ..Default::default()
+    });
+    sh.shapes.push(left);
+    let mut right = shape(9, "", "C4", "");
+    right.kind = ShapeKind::Connector;
+    right.format.connector = Some(Connector {
+        kind: ConnectorKind::Elbow,
+        start: Some(Glue { id: 6, idx: 1 }),
+        end: Some(Glue { id: 5, idx: 2 }),
+        head_end: ArrowHead::Triangle,
+        ..Default::default()
+    });
+    sh.shapes.push(right);
+    sh.sync_connectors();
+    // Upper box (128,20,120,60), lower (128,180,120,60): the routes loop
+    // out to x=110 and x=266, outside the endpoint boxes.
+    assert_eq!(
+        sh.connector_route(&sh.shapes[2]).unwrap(),
+        vec![(128.0, 50.0), (110.0, 50.0), (110.0, 130.0), (266.0, 130.0), (266.0, 210.0), (248.0, 210.0)]
+    );
+    assert_eq!(sh.connector_route(&sh.shapes[3]).unwrap(), vec![(128.0, 210.0), (110.0, 210.0), (110.0, 98.0), (188.0, 98.0), (188.0, 80.0)]);
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let drawing = drawing_xml(&bytes);
+    // Glue names the shapes' written cNvPr ids (model id + 1) at the
+    // DrawingML sites (0 top, 1 left, 2 bottom, 3 right).
+    assert!(drawing.contains("<a:stCxn id=\"6\" idx=\"1\"/>"), "{drawing}");
+    assert!(drawing.contains("<a:endCxn id=\"7\" idx=\"3\"/>"), "{drawing}");
+    assert!(drawing.contains("<a:stCxn id=\"7\" idx=\"1\"/>"), "{drawing}");
+    assert!(drawing.contains("<a:endCxn id=\"6\" idx=\"2\"/>"), "{drawing}");
+    // No 180-degree rotation: direction is flips plus adj outside the box.
+    assert!(!drawing.contains("rot=\"10800000\""), "{drawing}");
+    // Left loop: frame (128,50)-(248,210), bends at x=110, y=130, x=266.
+    assert!(drawing.contains("bentConnector5"), "{drawing}");
+    assert!(drawing.contains("<a:off x=\"1219200\" y=\"476250\"/>"), "{drawing}");
+    assert!(drawing.contains("<a:ext cx=\"1143000\" cy=\"1524000\"/>"), "{drawing}");
+    assert!(drawing.contains("name=\"adj1\" fmla=\"val -15000\""), "{drawing}");
+    assert!(drawing.contains("name=\"adj2\" fmla=\"val 50000\""), "{drawing}");
+    assert!(drawing.contains("name=\"adj3\" fmla=\"val 115000\""), "{drawing}");
+    // Right connector: frame (128,80)-(188,210) flipped vertically, bend
+    // column at x=110 and bend row at y=98.
+    assert!(drawing.contains("bentConnector4"), "{drawing}");
+    assert!(drawing.contains("flipV=\"1\""), "{drawing}");
+    assert!(drawing.contains("<a:off x=\"1219200\" y=\"762000\"/>"), "{drawing}");
+    assert!(drawing.contains("<a:ext cx=\"571500\" cy=\"1238250\"/>"), "{drawing}");
+    assert!(drawing.contains("name=\"adj1\" fmla=\"val -30000\""), "{drawing}");
+    assert!(drawing.contains("name=\"adj2\" fmla=\"val 86154\""), "{drawing}");
+    assert!(drawing.contains("<a:tailEnd type=\"triangle\"/>"), "{drawing}");
+
+    // Reopening in GridCraft keeps the loop routes and the glue.
+    let (wb2, _) = read_xlsx(&bytes).unwrap();
+    let sh = &wb2.sheets[0];
+    let left = sh.shapes.iter().find(|s| s.format.connector.as_ref().is_some_and(|c| c.end == Some(Glue { id: 6, idx: 3 }))).unwrap();
+    let route = sh.connector_route(left).unwrap();
+    assert_eq!(route.first(), Some(&(128.0, 50.0)), "{route:?}");
+    assert_eq!(route.last(), Some(&(248.0, 210.0)), "{route:?}");
+    assert!(route.iter().any(|q| (q.0 - 110.0).abs() < 1.0 && (q.1 - 130.0).abs() < 1.0), "loop bend kept: {route:?}");
+    assert!(route.iter().any(|q| (q.0 - 266.0).abs() < 1.0 && (q.1 - 130.0).abs() < 1.0), "loop bend kept: {route:?}");
+    let right = sh.shapes.iter().find(|s| s.format.connector.as_ref().is_some_and(|c| c.end == Some(Glue { id: 5, idx: 2 }))).unwrap();
+    let route = sh.connector_route(right).unwrap();
+    assert_eq!(route.first(), Some(&(128.0, 210.0)), "{route:?}");
+    assert_eq!(route.last(), Some(&(188.0, 80.0)), "{route:?}");
+    assert!(route.iter().any(|q| (q.0 - 110.0).abs() < 1.0), "loop bend kept: {route:?}");
+}
+
+/// A vertical-first elbow (bottom site to top site, ends level in x)
+/// writes a quarter turn with swapped extents, as Excel stores it, not a
+/// horizontal preset stretched over the route box.
+#[test]
+fn vertical_elbow_writes_quarter_turn() {
+    let mut wb = Workbook::new();
+    let sh = std::sync::Arc::make_mut(&mut wb.sheets[0]);
+    sh.shapes.push(shape(5, "rect", "C2", "Upper"));
+    sh.shapes.push(shape(6, "rect", "C10", "Lower"));
+    let mut conn = shape(8, "", "C4", "");
+    conn.kind = ShapeKind::Connector;
+    conn.format.connector = Some(Connector {
+        kind: ConnectorKind::Elbow,
+        start: Some(Glue { id: 5, idx: 2 }),
+        end: Some(Glue { id: 6, idx: 0 }),
+        head_end: ArrowHead::Triangle,
+        ..Default::default()
+    });
+    sh.shapes.push(conn);
+    sh.sync_connectors();
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let drawing = drawing_xml(&bytes);
+    assert!(drawing.contains("bentConnector3"), "{drawing}");
+    assert!(drawing.contains("rot=\"5400000\""), "90-degree turn: {drawing}");
+    assert!(drawing.contains("<a:stCxn id=\"6\" idx=\"2\"/>"), "{drawing}");
+    assert!(drawing.contains("<a:endCxn id=\"7\" idx=\"0\"/>"), "{drawing}");
+
+    let (wb2, _) = read_xlsx(&bytes).unwrap();
+    let sh = &wb2.sheets[0];
+    let conn = sh.shapes.iter().find(|s| s.is_connector()).unwrap();
+    let (p1, p2) = sh.connector_endpoints(conn).unwrap();
+    assert_eq!(p1, sh.site_pos(5, 2).unwrap());
+    assert_eq!(p2, sh.site_pos(6, 0).unwrap());
+}
