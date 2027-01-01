@@ -974,8 +974,51 @@ pub enum Obj<'a> {
 
 /// The drawing part for a sheet's objects (relationship ids already assigned).
 pub fn write_drawing(sheet: &Sheet, theme: &Theme, objs: &[Obj<'_>]) -> String {
+    // Excel repairs a drawing whose connector glue (`a:stCxn`/`a:endCxn`)
+    // names a shape that appears later in the part: it drops that
+    // connector and everything after it. A connector can precede its
+    // target in model (z) order when an endpoint is reattached to a
+    // newer shape, so write objects in an order where every glued
+    // target precedes its connector, moving objects as little as
+    // possible from their model order.
+    let model_id_of = |o: &Obj<'_>| match o {
+        Obj::Image(img, _) => img.id,
+        Obj::Chart(ch, _) => ch.id,
+        Obj::Shape(sh) => sh.id,
+    };
+    let mut order: Vec<usize> = Vec::with_capacity(objs.len());
+    let mut placed = vec![false; objs.len()];
+    while order.len() < objs.len() {
+        let mut progressed = false;
+        for (i, o) in objs.iter().enumerate() {
+            if placed[i] {
+                continue;
+            }
+            let deps_met = match o {
+                Obj::Shape(sh) => sh.format.connector.as_ref().is_none_or(|c| {
+                    [c.start, c.end].into_iter().flatten().all(|g| objs.iter().enumerate().all(|(j, other)| model_id_of(other) != g.id || placed[j]))
+                }),
+                _ => true,
+            };
+            if deps_met {
+                placed[i] = true;
+                order.push(i);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            // Glue cycle (a connector glued to itself or to another
+            // connector in a loop): keep the remaining model order.
+            for (i, done) in placed.iter().enumerate() {
+                if !done {
+                    order.push(i);
+                }
+            }
+            break;
+        }
+    }
     let mut items = Vec::with_capacity(objs.len());
-    for (i, o) in objs.iter().enumerate() {
+    for (i, o) in order.iter().map(|&i| (i, &objs[i])) {
         // The `cNvPr` id carries the model id plus one, so reopening
         // the file keeps each object's identity instead of
         // renumbering it by position; the name stays positional.
