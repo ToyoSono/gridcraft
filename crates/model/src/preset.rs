@@ -789,26 +789,301 @@ pub fn preset_text_insets(name: &str) -> (f32, f32, f32, f32) {
     }
 }
 
-/// Connection sites in the unit box, in DrawingML `idx` order for the common
-/// presets: 0 top, 1 left, 2 bottom, 3 right, then the four corners
-/// (4 top-left, 5 top-right, 6 bottom-right, 7 bottom-left). Diamond-like
-/// presets put 0..3 on their vertices, which the same fractions give.
-pub fn connection_sites() -> [(f32, f32); 8] {
-    [(0.5, 0.0), (0.0, 0.5), (0.5, 1.0), (1.0, 0.5), (0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+/// One connection site of a preset shape: position in the unit box and the
+/// outward direction a connector leaves by (zero for a centre site, where
+/// routing treats the end as free-facing). The list order is the DrawingML
+/// connection-site index (`idx` in `a:stCxn`/`a:endCxn`): the cardinal
+/// sites come first in top, left, bottom, right order where a preset has
+/// them, then the preset's extra sites. Counts and positions follow the
+/// Excel preset definitions as surveyed on the real application
+/// (2026-12-30/31): flowchart shapes are the four side midpoints except
+/// the circle-like connector/summing-junction/or (eight, on the circle),
+/// collate (top, bottom and the centre crossing), data (six, the slanted
+/// parallelogram set), magnetic disk/drum (five, including the cylinder
+/// face); rectangles are the four side midpoints; circle-like shapes have
+/// eight; polygons sit on their vertices (hexagon also the top/bottom edge
+/// midpoints); the funnel has none; gears have one per tooth, offset from
+/// the teeth; wedge/cloud callouts add the tip as a fifth site, the oval
+/// callout has the eight oval sites plus the tip, and line callouts are
+/// the four side midpoints of the text box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConnectionSite {
+    pub pos: Pt,
+    pub dir: Pt,
 }
 
-/// Outward direction of site `idx` (for elbow routing).
-pub fn site_dir(idx: u8) -> (f32, f32) {
-    match idx {
-        0 => (0.0, -1.0),
-        1 => (-1.0, 0.0),
-        2 => (0.0, 1.0),
-        3 => (1.0, 0.0),
-        4 => (-std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2),
-        5 => (std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2),
-        6 => (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2),
-        _ => (-std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2),
+fn site(pos: Pt, dir: Pt) -> ConnectionSite {
+    ConnectionSite { pos, dir }
+}
+/// Site whose outward direction points away from the box centre.
+fn radial(pos: Pt) -> ConnectionSite {
+    let d = (pos.0 - 0.5, pos.1 - 0.5);
+    let l = (d.0 * d.0 + d.1 * d.1).sqrt();
+    site(pos, if l < 1e-6 { (0.0, 0.0) } else { (d.0 / l, d.1 / l) })
+}
+/// The four side midpoints, top, left, bottom, right.
+fn cardinal4() -> Vec<ConnectionSite> {
+    vec![site((0.5, 0.0), (0.0, -1.0)), site((0.0, 0.5), (-1.0, 0.0)), site((0.5, 1.0), (0.0, 1.0)), site((1.0, 0.5), (1.0, 0.0))]
+}
+/// Eight sites on an ellipse: cardinals, then the four diagonals
+/// (top-left, top-right, bottom-right, bottom-left).
+fn ellipse8(cx: f32, cy: f32, rx: f32, ry: f32) -> Vec<ConnectionSite> {
+    let d = std::f32::consts::FRAC_1_SQRT_2;
+    let at = |ux: f32, uy: f32| site((cx + rx * ux, cy + ry * uy), (ux, uy));
+    vec![at(0.0, -1.0), at(-1.0, 0.0), at(0.0, 1.0), at(1.0, 0.0), at(-d, -d), at(d, -d), at(d, d), at(-d, d)]
+}
+/// `n` sites evenly around the centre starting at the top, clockwise,
+/// turned by `turn` radians (gears sit between their teeth).
+fn around(n: usize, radius: f32, turn: f32) -> Vec<ConnectionSite> {
+    (0..n)
+        .map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 + turn + i as f32 * std::f32::consts::TAU / n as f32;
+            site((0.5 + radius * a.cos(), 0.5 + radius * a.sin()), (a.cos(), a.sin()))
+        })
+        .collect()
+}
+
+/// Connection sites of preset `name` with adjustment fractions `adj`, in
+/// DrawingML `idx` order. Unknown presets fall back to the four side
+/// midpoints so imported shapes stay glueable; `funnel` has none.
+pub fn connection_sites_for(name: &str, adj: &[f64]) -> Vec<ConnectionSite> {
+    let a = |i: usize, d: f32| adj.get(i).map_or(d, |v| (*v as f32).clamp(-1.0, 2.0));
+    match name {
+        "funnel" => Vec::new(),
+        "line" => vec![radial((0.0, 0.0)), radial((1.0, 1.0))],
+        // ---- Flowchart exceptions (the rest are the four side midpoints) ----
+        "flowChartConnector" | "flowChartSummingJunction" | "flowChartOr" => ellipse8(0.5, 0.5, 0.5, 0.5),
+        "flowChartCollate" => vec![site((0.5, 0.0), (0.0, -1.0)), site((0.5, 1.0), (0.0, 1.0)), site((0.5, 0.5), (0.0, 0.0))],
+        "flowChartInputOutput" | "parallelogram" => {
+            let h = a(0, 0.25).clamp(0.0, 0.9);
+            vec![
+                site((0.5, 0.0), (0.0, -1.0)),
+                site((h / 2.0, 0.5), (-1.0, 0.0)),
+                site((0.5, 1.0), (0.0, 1.0)),
+                site((1.0 - h / 2.0, 0.5), (1.0, 0.0)),
+                site(((1.0 + h) / 2.0, 0.0), (0.0, -1.0)),
+                site(((1.0 - h) / 2.0, 1.0), (0.0, 1.0)),
+            ]
+        }
+        "flowChartMagneticDisk" => vec![
+            site((0.5, 0.0), (0.0, -1.0)),
+            site((0.0, 0.5), (-1.0, 0.0)),
+            site((0.5, 1.0), (0.0, 1.0)),
+            site((1.0, 0.5), (1.0, 0.0)),
+            // The inner edge of the disk face (the ellipse's left point).
+            site((0.78, 0.5), (1.0, 0.0)),
+        ],
+        "flowChartMagneticDrum" | "can" => {
+            let ry = a(0, 0.25).clamp(0.02, 0.49) / 2.0;
+            let mut v = cardinal4();
+            // The centre of the top face.
+            v.push(site((0.5, ry), (0.0, -1.0)));
+            v
+        }
+        n if n.starts_with("flowChart") => cardinal4(),
+        // ---- Basic ----
+        "ellipse" | "donut" | "teardrop" => ellipse8(0.5, 0.5, 0.5, 0.5),
+        "triangle" => {
+            let x = a(0, 0.5).clamp(0.0, 1.0);
+            vec![
+                site((x, 0.0), (0.0, -1.0)),
+                radial((x / 2.0, 0.5)),
+                site((0.5, 1.0), (0.0, 1.0)),
+                radial(((x + 1.0) / 2.0, 0.5)),
+                radial((0.0, 1.0)),
+                radial((1.0, 1.0)),
+            ]
+        }
+        "rtTriangle" => vec![
+            radial((0.0, 0.0)),
+            site((0.0, 0.5), (-1.0, 0.0)),
+            site((0.5, 1.0), (0.0, 1.0)),
+            radial((0.5, 0.5)),
+            radial((0.0, 1.0)),
+            radial((1.0, 1.0)),
+        ],
+        "pentagon" => {
+            let v = regular(5, -std::f32::consts::FRAC_PI_2);
+            vec![radial(v[0]), radial(v[4]), site((0.5, 1.0), (0.0, 1.0)), radial(v[1]), radial(v[3]), radial(v[2])]
+        }
+        "hexagon" => {
+            let h = a(0, 0.25).clamp(0.0, 0.5);
+            let mut v = cardinal4();
+            v.extend([(h, 0.0), (1.0 - h, 0.0), (1.0 - h, 1.0), (h, 1.0)].into_iter().map(radial));
+            v
+        }
+        "octagon" => {
+            let h = a(0, 0.29289).clamp(0.0, 0.5);
+            [(h, 0.0), (1.0 - h, 0.0), (1.0, h), (1.0, 1.0 - h), (1.0 - h, 1.0), (h, 1.0), (0.0, 1.0 - h), (0.0, h)].into_iter().map(radial).collect()
+        }
+        "trapezoid" => {
+            let h = a(0, 0.2).clamp(0.0, 0.5);
+            vec![
+                site((0.5, 0.0), (0.0, -1.0)),
+                site((h / 2.0, 0.5), (-1.0, 0.0)),
+                site((0.5, 1.0), (0.0, 1.0)),
+                site((1.0 - h / 2.0, 0.5), (1.0, 0.0)),
+            ]
+        }
+        "bevel" => {
+            let mut v = cardinal4();
+            v.extend([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].into_iter().map(radial));
+            v
+        }
+        "chord" => {
+            let mut v = cardinal4();
+            v.push(radial((0.85, 0.15)));
+            v
+        }
+        "pie" => {
+            let mut v = cardinal4();
+            v.push(site((0.5, 0.5), (0.0, 0.0)));
+            v.push(radial((0.85, 0.85)));
+            v
+        }
+        "arc" => vec![site((0.0, 0.5), (-1.0, 0.0)), site((0.5, 1.0), (0.0, 1.0)), site((1.0, 0.5), (1.0, 0.0))],
+        "corner" => {
+            let t = a(0, 0.5).clamp(0.05, 0.95);
+            vec![
+                site((t / 2.0, 0.0), (0.0, -1.0)),
+                site((0.0, 0.5), (-1.0, 0.0)),
+                site((0.5, 1.0), (0.0, 1.0)),
+                site((1.0, 1.0 - t / 2.0), (1.0, 0.0)),
+            ]
+        }
+        "diagStripe" => {
+            let t = a(0, 0.5).clamp(0.05, 0.95);
+            vec![
+                site((1.0 - t / 2.0, 0.0), (0.0, -1.0)),
+                site((0.0, 1.0 - t / 2.0), (-1.0, 0.0)),
+                site((t / 2.0, 1.0), (0.0, 1.0)),
+                site((1.0, t / 2.0), (1.0, 0.0)),
+            ]
+        }
+        "moon" => vec![site((0.5, 0.0), (0.0, -1.0)), site((0.0, 0.5), (-1.0, 0.0)), site((0.5, 1.0), (0.0, 1.0)), site((0.72, 0.5), (1.0, 0.0))],
+        "heart" => vec![site((0.5, 0.25), (0.0, -1.0)), site((0.5, 1.0), (0.0, 1.0))],
+        "lightningBolt" => {
+            [(0.55, 0.0), (0.15, 0.55), (0.42, 0.55), (0.30, 1.0), (0.85, 0.42), (0.55, 0.42), (0.78, 0.0)].into_iter().map(radial).collect()
+        }
+        "cube" => {
+            let d = a(0, 0.25).clamp(0.02, 0.8);
+            vec![
+                site(((1.0 - d) / 2.0 + d / 2.0, d / 2.0), (0.0, -1.0)),
+                site((0.0, (1.0 + d) / 2.0), (-1.0, 0.0)),
+                site(((1.0 - d) / 2.0, 1.0), (0.0, 1.0)),
+                site((1.0, (1.0 - d) / 2.0), (1.0, 0.0)),
+                radial((1.0 - d, d)),
+                radial((1.0, 0.0)),
+            ]
+        }
+        "gear6" => around(6, 0.44, std::f32::consts::PI / 6.0),
+        "gear9" => around(9, 0.44, std::f32::consts::PI / 9.0),
+        "mathMinus" => {
+            vec![site((0.5, 0.375), (0.0, -1.0)), site((0.0, 0.5), (-1.0, 0.0)), site((0.5, 0.625), (0.0, 1.0)), site((1.0, 0.5), (1.0, 0.0))]
+        }
+        "mathMultiply" => [(0.15, 0.15), (0.15, 0.85), (0.85, 0.85), (0.85, 0.15)].into_iter().map(radial).collect(),
+        "mathDivide" => {
+            vec![site((0.5, 0.05), (0.0, -1.0)), site((0.0, 0.5), (-1.0, 0.0)), site((0.5, 0.95), (0.0, 1.0)), site((1.0, 0.5), (1.0, 0.0))]
+        }
+        "mathEqual" | "mathNotEqual" => vec![
+            site((0.5, 0.28), (0.0, -1.0)),
+            site((0.0, 0.36), (-1.0, 0.0)),
+            site((0.5, 0.72), (0.0, 1.0)),
+            site((1.0, 0.36), (1.0, 0.0)),
+            site((0.0, 0.64), (-1.0, 0.0)),
+            site((1.0, 0.64), (1.0, 0.0)),
+        ],
+        // ---- Arrows (cardinal order: top, left, bottom, right) ----
+        "rightArrow" | "stripedRightArrow" | "notchedRightArrow" => {
+            let head = a(1, 0.5).clamp(0.05, 0.95);
+            vec![
+                site((1.0 - head, 0.0), (0.0, -1.0)),
+                site((0.0, 0.5), (-1.0, 0.0)),
+                site((1.0 - head, 1.0), (0.0, 1.0)),
+                site((1.0, 0.5), (1.0, 0.0)),
+            ]
+        }
+        "leftArrow" => vec![site((0.5, 0.0), (0.0, -1.0)), site((0.0, 0.5), (-1.0, 0.0)), site((0.5, 1.0), (0.0, 1.0)), site((1.0, 0.5), (1.0, 0.0))],
+        "upArrow" => vec![site((0.5, 0.0), (0.0, -1.0)), site((0.0, 0.5), (-1.0, 0.0)), site((0.5, 1.0), (0.0, 1.0)), site((1.0, 0.5), (1.0, 0.0))],
+        "downArrow" => cardinal4(),
+        "leftRightArrow" => {
+            let mut v = cardinal4();
+            v.push(site((0.28, 0.0), (0.0, -1.0)));
+            v.push(site((0.72, 0.0), (0.0, -1.0)));
+            v
+        }
+        "upDownArrow" => {
+            let mut v = cardinal4();
+            v.push(site((0.0, 0.28), (-1.0, 0.0)));
+            v.push(site((0.0, 0.72), (-1.0, 0.0)));
+            v
+        }
+        "chevron" => {
+            vec![site((0.375, 0.0), (0.0, -1.0)), site((0.25, 0.5), (-1.0, 0.0)), site((0.375, 1.0), (0.0, 1.0)), site((1.0, 0.5), (1.0, 0.0))]
+        }
+        "bentArrow" | "bentUpArrow" => {
+            vec![site((0.81, 0.0), (0.0, -1.0)), site((0.0, 0.81), (-1.0, 0.0)), site((0.4, 1.0), (0.0, 1.0)), site((1.0, 0.38), (1.0, 0.0))]
+        }
+        "uturnArrow" => {
+            vec![site((0.5, 0.0), (0.0, -1.0)), site((0.08, 1.0), (0.0, 1.0)), site((0.2, 1.0), (0.0, 1.0)), site((0.92, 1.0), (0.0, 1.0))]
+        }
+        // ---- Stars and banners: one site per outer point ----
+        "star4" => around(4, 0.5, 0.0),
+        "star5" => around(5, 0.5, 0.0),
+        "star6" => around(6, 0.5, 0.0),
+        "star7" => around(7, 0.5, 0.0),
+        "star8" => around(8, 0.5, 0.0),
+        "star12" => around(12, 0.5, 0.0),
+        "star16" => around(16, 0.5, 0.0),
+        "star24" => around(24, 0.5, 0.0),
+        "star32" => around(32, 0.5, 0.0),
+        "irregularSeal1" | "irregularSeal2" => around(5, 0.5, 0.0),
+        // ---- Callouts ----
+        "wedgeRectCallout" | "wedgeRoundRectCallout" => {
+            let tip = (a(0, 0.75).clamp(0.0, 1.0), a(1, 1.0).clamp(0.0, 1.0));
+            vec![
+                site((0.425, 0.0), (0.0, -1.0)),
+                site((0.0, 0.36), (-1.0, 0.0)),
+                site((0.425, 0.72), (0.0, 1.0)),
+                site((0.85, 0.36), (1.0, 0.0)),
+                radial(tip),
+            ]
+        }
+        "wedgeEllipseCallout" => {
+            let tip = (a(0, 0.75).clamp(0.0, 1.0), a(1, 1.0).clamp(0.0, 1.0));
+            let mut v = ellipse8(0.42, 0.36, 0.42, 0.36);
+            v.push(radial(tip));
+            v
+        }
+        "cloudCallout" => {
+            let mut v = cardinal4();
+            v.push(site((0.32, 0.98), (0.0, 1.0)));
+            v
+        }
+        "borderCallout1"
+        | "borderCallout2"
+        | "borderCallout3"
+        | "accentCallout1"
+        | "accentCallout2"
+        | "accentCallout3"
+        | "accentBorderCallout1"
+        | "accentBorderCallout2"
+        | "accentBorderCallout3" => {
+            vec![site((0.4, 0.0), (0.0, -1.0)), site((0.0, 0.35), (-1.0, 0.0)), site((0.4, 0.7), (0.0, 1.0)), site((0.8, 0.35), (1.0, 0.0))]
+        }
+        // Rectangles and everything else (round/snip variants, diamond,
+        // homePlate, frame, halfFrame, plus, sun, cloud, foldedCorner,
+        // plaque, blockArc, quad/curved/circular/swoosh arrows, ribbons,
+        // scrolls, waves, and unknown presets): the four side midpoints,
+        // which for diamond/homePlate/quadArrow are the vertices.
+        _ => cardinal4(),
     }
+}
+
+/// Outward direction of site `idx` of preset `name`, for painters that only
+/// have the glue index. `(0, 0)` when the index names no site.
+pub fn site_dir_for(name: &str, adj: &[f64], idx: u8) -> Pt {
+    connection_sites_for(name, adj).get(usize::from(idx)).map_or((0.0, 0.0), |s| s.dir)
 }
 
 /// Ear-clipping triangulation of one simple polygon (either winding).
@@ -1075,8 +1350,19 @@ impl Connector {
             return self.route.iter().map(|q| (rect.0 + (q.0 - rb.0) * sx, rect.1 + (q.1 - rb.1) * sy)).collect();
         }
         let (s, e) = self.free_endpoints(rect);
-        let sd = self.start.map_or((0.0, 0.0), |g| site_dir(g.idx));
-        let ed = self.end.map_or((0.0, 0.0), |g| site_dir(g.idx));
+        // Without the sheet the glued shape's preset is unknown; the first
+        // four sites are the cardinals in top/left/bottom/right order for
+        // most presets, which is the fallback direction used here. The
+        // synced route above is authoritative whenever it exists.
+        let approx_dir = |idx: u8| match idx {
+            0 => (0.0, -1.0),
+            1 => (-1.0, 0.0),
+            2 => (0.0, 1.0),
+            3 => (1.0, 0.0),
+            _ => (0.0, 0.0),
+        };
+        let sd = self.start.map_or((0.0, 0.0), |g| approx_dir(g.idx));
+        let ed = self.end.map_or((0.0, 0.0), |g| approx_dir(g.idx));
         connector_route(self.kind, s, e, sd, ed, self.bend)
     }
     /// Shifts every stored sheet point by (dx, dy): a copy/paste offset.
@@ -1097,6 +1383,68 @@ impl Connector {
 }
 /// Stub length a glued elbow/curved connector first runs out of its shape.
 pub const CONNECTOR_STUB: f32 = 18.0;
+
+/// Most segments an elbow/curved connector may have: Excel's
+/// bentConnector5/curvedConnector5 are the largest connector presets, so
+/// a sixth segment could not be written to XLSX faithfully. Automatic
+/// routes stay within it, and adding a manual bend beyond it is refused.
+pub const MAX_CONNECTOR_SEGMENTS: usize = 5;
+
+/// Route points merged down to at most `max_points` by repeatedly dropping
+/// the interior point whose removal deviates least from the route (used
+/// when a legacy route with more bends is written as a
+/// bent/curvedConnector5). Endpoints always stay.
+pub fn cap_route_points(route: &[Pt], max_points: usize) -> Vec<Pt> {
+    let mut pts: Vec<Pt> = route.to_vec();
+    while pts.len() > max_points.max(2) {
+        let mut worst = 1usize;
+        let mut worst_dev = f32::INFINITY;
+        for i in 1..pts.len() - 1 {
+            let (a, b, c) = (pts[i - 1], pts[i], pts[i + 1]);
+            let (dx, dy) = (c.0 - a.0, c.1 - a.1);
+            let len = (dx * dx + dy * dy).sqrt();
+            let dev = if len < 0.01 { ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() } else { ((b.0 - a.0) * dy - (b.1 - a.1) * dx).abs() / len };
+            if dev < worst_dev {
+                worst_dev = dev;
+                worst = i;
+            }
+        }
+        pts.remove(worst);
+    }
+    pts
+}
+
+/// An orthogonal route merged down to at most `max_points` points by
+/// repeatedly collapsing its shortest interior segment (the following
+/// bend slides onto the previous segment's line), so the result stays
+/// orthogonal with the same endpoints. Used when a legacy route with
+/// more than five segments is written as a bent/curvedConnector5.
+pub fn cap_orthogonal_route(route: &[Pt], max_points: usize) -> Vec<Pt> {
+    let mut pts: Vec<Pt> = route.to_vec();
+    while pts.len() > max_points.max(2) && pts.len() > 4 {
+        // Shortest interior segment (not touching an endpoint).
+        let mut seg = 1usize;
+        let mut best = f32::INFINITY;
+        for i in 1..pts.len() - 2 {
+            let len = (pts[i + 1].0 - pts[i].0).abs() + (pts[i + 1].1 - pts[i].1).abs();
+            if len < best {
+                best = len;
+                seg = i;
+            }
+        }
+        let (a, b) = (pts[seg - 1], pts[seg]);
+        // Slide the bend after the collapsed segment onto the line of the
+        // segment before it, then drop the segment's two bends.
+        if (a.1 - b.1).abs() < 0.01 {
+            pts[seg + 2].1 = a.1;
+        } else {
+            pts[seg + 2].0 = a.0;
+        }
+        pts.drain(seg..=seg + 1);
+        pts = simplify_route(pts);
+    }
+    pts
+}
 
 /// Cardinal (axis-aligned) version of an outward direction: corner sites
 /// (diagonal) exit along whichever axis leads toward `toward`.
@@ -1164,6 +1512,29 @@ pub fn segment_crosses_box(a: Pt, b: Pt, bx: (f32, f32, f32, f32)) -> bool {
     }
 }
 
+/// Facing sides with at least two stub lengths between them: the crank
+/// whose middle segment sits at the midpoint of the gap (the legacy bend
+/// fraction slides it between the stub tips instead). `None` when the
+/// sides do not face, the gap is smaller (the stubs do not both fit, so
+/// the search routes around the side), or the crank would cross a shape.
+fn facing_crank(s: Pt, e: Pt, sd: Pt, ed: Pt, bend: Option<f32>, bounds: &[Option<(f32, f32, f32, f32)>; 2]) -> Option<Vec<Pt>> {
+    let stub = CONNECTOR_STUB;
+    if sd == (0.0, 0.0) || ed != (-sd.0, -sd.1) {
+        return None;
+    }
+    let gap = (e.0 - s.0) * sd.0 + (e.1 - s.1) * sd.1;
+    if gap < 2.0 * stub {
+        return None;
+    }
+    let f = bend.unwrap_or(0.5).clamp(0.0, 1.0);
+    let along = stub + f * (gap - 2.0 * stub);
+    let m1 = (s.0 + sd.0 * along, s.1 + sd.1 * along);
+    let m2 = (e.0 + ed.0 * (gap - along), e.1 + ed.1 * (gap - along));
+    let route = simplify_route(vec![s, m1, m2, e]);
+    let crosses = route.windows(2).any(|w| bounds.iter().flatten().any(|bx| segment_crosses_box(w[0], w[1], *bx)));
+    (!crosses).then_some(route)
+}
+
 /// Automatic elbow route: leaves the start along `sd` and enters the end
 /// against `ed` (both cardinal, zero for a free end), never crossing the
 /// interior of either connected shape's box when an orthogonal route around
@@ -1172,6 +1543,9 @@ fn auto_elbow(s: Pt, e: Pt, sd: Pt, ed: Pt, bend: Option<f32>, bounds: &[Option<
     let stub = CONNECTOR_STUB;
     let s1 = if sd == (0.0, 0.0) { s } else { (s.0 + sd.0 * stub, s.1 + sd.1 * stub) };
     let e1 = if ed == (0.0, 0.0) { e } else { (e.0 + ed.0 * stub, e.1 + ed.1 * stub) };
+    if let Some(route) = facing_crank(s, e, sd, ed, bend, bounds) {
+        return route;
+    }
     // Candidate grid lines: endpoints, stubs, shape edges with clearance,
     // centres and the midway line (or the legacy bend position).
     let mut xs = vec![s.0, s1.0, e.0, e1.0];
@@ -1200,14 +1574,18 @@ fn auto_elbow(s: Pt, e: Pt, sd: Pt, ed: Pt, bend: Option<f32>, bounds: &[Option<
     };
     let boxes: Vec<(f32, f32, f32, f32)> = bounds.iter().flatten().copied().collect();
     let blocked = |a: Pt, b: Pt| boxes.iter().any(|bx| segment_crosses_box(a, b, *bx));
-    // Dijkstra over (grid node, incoming axis 0=none 1=horizontal 2=vertical),
-    // costing length plus a bend penalty, so the route prefers few bends and
-    // then the shortest clean way around. A hair of top/left preference makes
-    // the loop-around case (equal left/right) deterministic.
+    // Dijkstra over (grid node, incoming axis 0=none 1=horizontal
+    // 2=vertical, segments used so far), costing length plus a bend
+    // penalty, so the route prefers few bends and then the shortest clean
+    // way around, never exceeding MAX_CONNECTOR_SEGMENTS segments in
+    // total (stubs included). A hair of side preference makes the
+    // loop-around case (equal left/right) deterministic: left/top by
+    // default, with the same-side defaults Excel/draw.io use (N-N loops
+    // right, E-E loops below).
     let (nx, ny) = (xs.len(), ys.len());
-    let idx = |x: usize, y: usize, d: usize| (y * nx + x) * 3 + d;
-    let mut dist = vec![f32::INFINITY; nx * ny * 3];
-    let mut prev: Vec<Option<usize>> = vec![None; nx * ny * 3];
+    let idx = |x: usize, y: usize, d: usize, segs: usize| ((y * nx + x) * 3 + d) * (MAX_CONNECTOR_SEGMENTS + 1) + segs;
+    let mut dist = vec![f32::INFINITY; nx * ny * 3 * (MAX_CONNECTOR_SEGMENTS + 1)];
+    let mut prev: Vec<Option<usize>> = vec![None; nx * ny * 3 * (MAX_CONNECTOR_SEGMENTS + 1)];
     let start_dir = if sd.0 != 0.0 {
         1
     } else if sd.1 != 0.0 {
@@ -1215,8 +1593,16 @@ fn auto_elbow(s: Pt, e: Pt, sd: Pt, ed: Pt, bend: Option<f32>, bounds: &[Option<
     } else {
         0
     };
-    dist[idx(start.0, start.1, start_dir)] = 0.0;
-    let mut open: Vec<(f32, usize)> = vec![(0.0, idx(start.0, start.1, start_dir))];
+    let start_segs = usize::from(sd != (0.0, 0.0));
+    dist[idx(start.0, start.1, start_dir, start_segs)] = 0.0;
+    let mut open: Vec<(f32, usize)> = vec![(0.0, idx(start.0, start.1, start_dir, start_segs))];
+    let pref = if sd == ed && sd == (0.0, -1.0) {
+        (-1.0, 1.0)
+    } else if sd == ed && sd == (1.0, 0.0) {
+        (1.0, -1.0)
+    } else {
+        (1.0, 1.0)
+    };
     let bend_x = s1.0 + (e1.0 - s1.0) * f;
     let bend_y = s1.1 + (e1.1 - s1.1) * f;
     while let Some(pos) = open.iter().enumerate().min_by(|a, b| a.1.0.total_cmp(&b.1.0)).map(|(i, _)| i) {
@@ -1224,21 +1610,36 @@ fn auto_elbow(s: Pt, e: Pt, sd: Pt, ed: Pt, bend: Option<f32>, bounds: &[Option<
         if cost > dist[state] + 0.001 {
             continue;
         }
-        let d = state % 3;
-        let (x, y) = ((state / 3) % nx, state / 3 / nx);
+        let segs = state % (MAX_CONNECTOR_SEGMENTS + 1);
+        let d = (state / (MAX_CONNECTOR_SEGMENTS + 1)) % 3;
+        let node_i = state / (MAX_CONNECTOR_SEGMENTS + 1) / 3;
+        let (x, y) = (node_i % nx, node_i / nx);
         if (x, y) == goal {
-            // Reconstruct.
-            let mut cur = Some(state);
-            let mut rev = Vec::new();
-            while let Some(st) = cur {
-                rev.push((xs[(st / 3) % nx], ys[st / 3 / nx]));
-                cur = prev[st];
+            // The end stub is one more segment unless the route already
+            // arrives along its axis.
+            let ed_axis = if ed.0 != 0.0 {
+                1
+            } else if ed.1 != 0.0 {
+                2
+            } else {
+                0
+            };
+            if segs + usize::from(ed != (0.0, 0.0) && d != ed_axis) <= MAX_CONNECTOR_SEGMENTS {
+                // Reconstruct.
+                let mut cur = Some(state);
+                let mut rev = Vec::new();
+                while let Some(st) = cur {
+                    let ni = st / (MAX_CONNECTOR_SEGMENTS + 1) / 3;
+                    rev.push((xs[ni % nx], ys[ni / nx]));
+                    cur = prev[st];
+                }
+                rev.reverse();
+                let mut pts = vec![s];
+                pts.extend(rev);
+                pts.push(e);
+                return simplify_route(pts);
             }
-            rev.reverse();
-            let mut pts = vec![s];
-            pts.extend(rev);
-            pts.push(e);
-            return simplify_route(pts);
+            continue;
         }
         for (dx, dy, nd) in [(-1isize, 0isize, 1usize), (1, 0, 1), (0, -1, 2), (0, 1, 2)] {
             let (qx, qy) = (x as isize + dx, y as isize + dy);
@@ -1287,8 +1688,14 @@ fn auto_elbow(s: Pt, e: Pt, sd: Pt, ed: Pt, bend: Option<f32>, bounds: &[Option<
                     step += (a.1 - bend_y).abs() * 0.5;
                 }
             }
-            step += 0.0001 * (b.0 + b.1);
-            let ns = idx(qx, qy, nd);
+            step += 0.0001 * (pref.0 * b.0 + pref.1 * b.1);
+            // A step along the current axis continues the segment (the
+            // start stub included); turning starts a new one.
+            let nsegs = segs + usize::from(d != nd);
+            if nsegs > MAX_CONNECTOR_SEGMENTS {
+                continue;
+            }
+            let ns = idx(qx, qy, nd, nsegs);
             if cost + step < dist[ns] - 0.001 {
                 dist[ns] = cost + step;
                 prev[ns] = Some(state);
@@ -1407,7 +1814,7 @@ fn adapted_route_valid(pts: &[Pt], old_dirs: &[Pt], sd: Pt, ed: Pt, boxes: &[(f3
 /// segments that a moved shape now covers are first nudged out by shifting
 /// the whole segment line to just outside the shape.
 pub fn adapt_elbow_route(prev: &[Pt], s: Pt, e: Pt, sd: Pt, ed: Pt, bounds: &[Option<(f32, f32, f32, f32)>; 2], manual: bool) -> Option<Vec<Pt>> {
-    if prev.len() < 2 || !prev.iter().all(|p| p.0.is_finite() && p.1.is_finite()) {
+    if prev.len() < 2 || prev.len() - 1 > MAX_CONNECTOR_SEGMENTS || !prev.iter().all(|p| p.0.is_finite() && p.1.is_finite()) {
         return None;
     }
     let sd = cardinal_dir(sd, s, e);
@@ -1554,55 +1961,47 @@ pub struct RouteSpec<'a> {
     pub bounds: [Option<(f32, f32, f32, f32)>; 2],
 }
 
-/// The polyline a connector draws, in sheet points.
-pub fn connector_route_full(spec: RouteSpec<'_>) -> Vec<Pt> {
+/// The orthogonal skeleton a connector's route is built from: the elbow
+/// route itself, and for a curved connector the route it smooths (its
+/// bends are the curve's control points). Straight connectors have no
+/// bends, so the skeleton is the segment itself.
+pub fn connector_skeleton(spec: RouteSpec<'_>) -> Vec<Pt> {
     let RouteSpec { kind, s, e, sd, ed, bend, waypoints, bounds } = spec;
-    let bounds = &bounds;
+    if kind == ConnectorKind::Straight {
+        return vec![s, e];
+    }
     let sd = cardinal_dir(sd, s, e);
     let ed = cardinal_dir(ed, e, s);
-    match kind {
-        ConnectorKind::Straight => vec![s, e],
-        ConnectorKind::Curved => {
-            if waypoints.is_empty() {
-                let d = ((e.0 - s.0).powi(2) + (e.1 - s.1).powi(2)).sqrt().max(1.0);
-                let dir = |v: Pt, f: Pt| if v == (0.0, 0.0) { f } else { v };
-                let sd = dir(sd, ((e.0 - s.0) / d, (e.1 - s.1) / d));
-                let ed = dir(ed, ((s.0 - e.0) / d, (s.1 - e.1) / d));
-                let k = (d * 0.4).max(CONNECTOR_STUB);
-                cubic(s, (s.0 + sd.0 * k, s.1 + sd.1 * k), (e.0 + ed.0 * k, e.1 + ed.1 * k), e, 24)
-            } else {
-                // Smooth curve through the waypoints, tangent to the sides at
-                // the ends (Catmull-Rom sampled as cubics).
-                let stub = CONNECTOR_STUB;
-                let mut ctrl = vec![s];
-                if sd != (0.0, 0.0) {
-                    ctrl.push((s.0 + sd.0 * stub, s.1 + sd.1 * stub));
-                }
-                ctrl.extend(waypoints.iter().copied());
-                if ed != (0.0, 0.0) {
-                    ctrl.push((e.0 + ed.0 * stub, e.1 + ed.1 * stub));
-                }
-                ctrl.push(e);
-                let mut out = Vec::new();
-                for i in 0..ctrl.len() - 1 {
-                    let p0 = ctrl[i.saturating_sub(1)];
-                    let (p1, p2) = (ctrl[i], ctrl[i + 1]);
-                    let p3 = ctrl[(i + 2).min(ctrl.len() - 1)];
-                    let c1 = (p1.0 + (p2.0 - p0.0) / 6.0, p1.1 + (p2.1 - p0.1) / 6.0);
-                    let c2 = (p2.0 - (p3.0 - p1.0) / 6.0, p2.1 - (p3.1 - p1.1) / 6.0);
-                    let seg = cubic(p1, c1, c2, p2, 12);
-                    out.extend(if i == 0 { seg } else { seg.into_iter().skip(1).collect::<Vec<_>>() });
-                }
-                out
-            }
-        }
-        ConnectorKind::Elbow => {
-            if waypoints.is_empty() {
-                auto_elbow(s, e, sd, ed, bend, bounds)
-            } else {
-                manual_elbow(s, e, sd, ed, waypoints)
-            }
-        }
+    if waypoints.is_empty() { auto_elbow(s, e, sd, ed, bend, &bounds) } else { manual_elbow(s, e, sd, ed, waypoints) }
+}
+
+/// A curved connector's sampled curve: its elbow skeleton smoothed as
+/// quadratic Beziers whose control points are the skeleton bends and
+/// whose joins are the skeleton segment midpoints, so the curve cuts
+/// inside manual bends instead of passing through them and leaves/enters
+/// perpendicular to the glued sides.
+fn smooth_skeleton(skeleton: &[Pt]) -> Vec<Pt> {
+    if skeleton.len() <= 2 {
+        return skeleton.to_vec();
+    }
+    let bends = &skeleton[1..skeleton.len() - 1];
+    let mut out: Vec<Pt> = Vec::new();
+    let mut from = skeleton[0];
+    for (i, &bend) in bends.iter().enumerate() {
+        let to = if i + 1 < bends.len() { ((bend.0 + bends[i + 1].0) / 2.0, (bend.1 + bends[i + 1].1) / 2.0) } else { skeleton[skeleton.len() - 1] };
+        let seg = quad(from, bend, to, 16);
+        out.extend(if out.is_empty() { seg } else { seg.into_iter().skip(1).collect::<Vec<_>>() });
+        from = to;
+    }
+    out
+}
+
+/// The polyline a connector draws, in sheet points.
+pub fn connector_route_full(spec: RouteSpec<'_>) -> Vec<Pt> {
+    match spec.kind {
+        ConnectorKind::Straight => vec![spec.s, spec.e],
+        ConnectorKind::Curved => smooth_skeleton(&connector_skeleton(spec)),
+        ConnectorKind::Elbow => connector_skeleton(spec),
     }
 }
 
@@ -1689,7 +2088,7 @@ mod tests {
         let a = (100.0, 40.0, 120.0, 60.0);
         let b = (100.0, 220.0, 120.0, 60.0);
         let site = |bx: (f32, f32, f32, f32), idx: u8| {
-            let (fx, fy) = connection_sites()[idx as usize];
+            let (fx, fy) = connection_sites_for("rect", &[])[idx as usize].pos;
             (bx.0 + fx * bx.2, bx.1 + fy * bx.3)
         };
         for si in 0..4u8 {
@@ -1699,8 +2098,8 @@ mod tests {
                     kind: ConnectorKind::Elbow,
                     s,
                     e,
-                    sd: site_dir(si),
-                    ed: site_dir(ei),
+                    sd: site_dir_for("rect", &[], si),
+                    ed: site_dir_for("rect", &[], ei),
                     bend: None,
                     waypoints: &[],
                     bounds: [Some(a), Some(b)],
@@ -1714,10 +2113,10 @@ mod tests {
                 }
                 // First segment along the start side's outward direction,
                 // last segment against the end side's.
-                let sd = site_dir(si);
+                let sd = site_dir_for("rect", &[], si);
                 let first = (r[1].0 - r[0].0, r[1].1 - r[0].1);
                 assert!(first.0 * sd.0 + first.1 * sd.1 > 0.0, "{si}->{ei} first {r:?}");
-                let ed = site_dir(ei);
+                let ed = site_dir_for("rect", &[], ei);
                 let n = r.len();
                 let last = (r[n - 1].0 - r[n - 2].0, r[n - 1].1 - r[n - 2].1);
                 assert!(last.0 * ed.0 + last.1 * ed.1 < 0.0, "{si}->{ei} last {r:?}");
@@ -1729,8 +2128,8 @@ mod tests {
             kind: ConnectorKind::Elbow,
             s: site(b, 2),
             e: site(a, 0),
-            sd: site_dir(2),
-            ed: site_dir(0),
+            sd: site_dir_for("rect", &[], 2),
+            ed: site_dir_for("rect", &[], 0),
             bend: None,
             waypoints: &[],
             bounds: [Some(b), Some(a)],
@@ -1743,8 +2142,8 @@ mod tests {
             kind: ConnectorKind::Elbow,
             s: site(a, 3),
             e: site(b, 1),
-            sd: site_dir(3),
-            ed: site_dir(1),
+            sd: site_dir_for("rect", &[], 3),
+            ed: site_dir_for("rect", &[], 1),
             bend: None,
             waypoints: &[],
             bounds: [Some(a), Some(b)],
@@ -1761,7 +2160,7 @@ mod tests {
         let a = (100.0, 40.0, 120.0, 60.0);
         let b = (100.0, 220.0, 120.0, 60.0);
         let site = |bx: (f32, f32, f32, f32), idx: u8| {
-            let (fx, fy) = connection_sites()[idx as usize];
+            let (fx, fy) = connection_sites_for("rect", &[])[idx as usize].pos;
             (bx.0 + fx * bx.2, bx.1 + fy * bx.3)
         };
         let route = |sb: (f32, f32, f32, f32), si: u8, eb: (f32, f32, f32, f32), ei: u8| {
@@ -1769,8 +2168,8 @@ mod tests {
                 kind: ConnectorKind::Elbow,
                 s: site(sb, si),
                 e: site(eb, ei),
-                sd: site_dir(si),
-                ed: site_dir(ei),
+                sd: site_dir_for("rect", &[], si),
+                ed: site_dir_for("rect", &[], ei),
                 bend: None,
                 waypoints: &[],
                 bounds: [Some(sb), Some(eb)],
@@ -1785,8 +2184,16 @@ mod tests {
                 // Move the end box; then the start box instead.
                 for moved_end in [true, false] {
                     let (sb2, eb2) = if moved_end { (sb, (eb.0 + dx, eb.1 + dy, eb.2, eb.3)) } else { ((sb.0 + dx, sb.1 + dy, sb.2, sb.3), eb) };
-                    let r = adapt_elbow_route(&r0, site(sb2, si), site(eb2, ei), site_dir(si), site_dir(ei), &[Some(sb2), Some(eb2)], false)
-                        .unwrap_or_else(|| panic!("{si}->{ei} move ({dx},{dy}) end={moved_end} should adapt {r0:?}"));
+                    let r = adapt_elbow_route(
+                        &r0,
+                        site(sb2, si),
+                        site(eb2, ei),
+                        site_dir_for("rect", &[], si),
+                        site_dir_for("rect", &[], ei),
+                        &[Some(sb2), Some(eb2)],
+                        false,
+                    )
+                    .unwrap_or_else(|| panic!("{si}->{ei} move ({dx},{dy}) end={moved_end} should adapt {r0:?}"));
                     assert_eq!(r.len(), r0.len(), "{si}->{ei} move ({dx},{dy}) end={moved_end}: {r0:?} -> {r:?}");
                     // The loop side is preserved: bends stay on the same
                     // side of both boxes as before the move.
@@ -1802,7 +2209,18 @@ mod tests {
         // re-routes): end box dragged far past the start box sideways.
         let r0 = route(a, 2, b_off, 0);
         let eb2 = (b.0 - 260.0, b.1, b.2, b.3);
-        assert!(adapt_elbow_route(&r0, site(a, 2), site(eb2, 0), site_dir(2), site_dir(0), &[Some(a), Some(eb2)], false).is_none());
+        assert!(
+            adapt_elbow_route(
+                &r0,
+                site(a, 2),
+                site(eb2, 0),
+                site_dir_for("rect", &[], 2),
+                site_dir_for("rect", &[], 0),
+                &[Some(a), Some(eb2)],
+                false
+            )
+            .is_none()
+        );
         // Manual bends stay absolute; a shape moved over a bend nudges the
         // segment line out instead of adding a kink.
         let manual = vec![(160.0, 100.0), (160.0, 160.0), (60.0, 160.0), (60.0, 22.0), (160.0, 22.0), (160.0, 40.0)];
@@ -1847,6 +2265,187 @@ mod tests {
         assert_eq!(c.last(), Some(&(80.0, 40.0)));
         assert!(arrowhead_poly(ArrowHead::Triangle, (10.0, 0.0), (1.0, 0.0), 12.0).len() == 3);
     }
+
+    #[test]
+    fn connection_site_counts_match_the_excel_survey() {
+        let count = |name: &str| connection_sites_for(name, &[]).len();
+        // Rectangles and flowchart shapes: four side midpoints.
+        for name in [
+            "rect",
+            "roundRect",
+            "round1Rect",
+            "snip2DiagRect",
+            "flowChartProcess",
+            "flowChartDecision",
+            "flowChartDocument",
+            "flowChartMagneticTape",
+            "diamond",
+            "homePlate",
+            "trapezoid",
+        ] {
+            assert_eq!(count(name), 4, "{name}");
+        }
+        // Circle-like: eight. Flowchart exceptions.
+        for name in ["ellipse", "donut", "flowChartConnector", "flowChartSummingJunction", "flowChartOr"] {
+            assert_eq!(count(name), 8, "{name}");
+        }
+        assert_eq!(count("flowChartCollate"), 3);
+        assert_eq!(count("flowChartInputOutput"), 6);
+        assert_eq!(count("flowChartMagneticDisk"), 5);
+        assert_eq!(count("flowChartMagneticDrum"), 5);
+        // Polygons on vertices (hexagon also top/bottom midpoints).
+        assert_eq!(count("triangle"), 6);
+        assert_eq!(count("pentagon"), 6);
+        assert_eq!(count("hexagon"), 8);
+        assert_eq!(count("octagon"), 8);
+        assert_eq!(count("parallelogram"), 6);
+        // Funnel none; gears one per tooth, offset from the teeth.
+        assert_eq!(count("funnel"), 0);
+        assert_eq!(count("gear6"), 6);
+        assert_eq!(count("gear9"), 9);
+        let gear = connection_sites_for("gear6", &[]);
+        assert!(gear.iter().all(|s| (s.pos.0 - 0.5).abs() > 0.01 || s.pos.1 > 0.2), "no site on the top tooth: {gear:?}");
+        // Callouts: wedge/cloud five including the tip, oval eight plus
+        // tip, line callouts four.
+        assert_eq!(count("wedgeRectCallout"), 5);
+        assert_eq!(count("wedgeRoundRectCallout"), 5);
+        assert_eq!(count("cloudCallout"), 5);
+        assert_eq!(count("wedgeEllipseCallout"), 9);
+        for name in ["borderCallout1", "accentCallout2", "accentBorderCallout3"] {
+            assert_eq!(count(name), 4, "{name}");
+        }
+        // Stars: one per point. Every catalog preset has a site list.
+        assert_eq!(count("star5"), 5);
+        assert_eq!(count("star8"), 8);
+        for p in PRESETS {
+            let sites = connection_sites_for(p.name, &[]);
+            assert_eq!(sites.is_empty(), p.name == "funnel", "{}", p.name);
+            assert!(sites.iter().all(|s| s.pos.0.is_finite() && s.pos.1.is_finite()), "{}", p.name);
+        }
+        // Cardinal order is top, left, bottom, right where present, so a
+        // glued idx means the same side in Excel.
+        let rect = connection_sites_for("rect", &[]);
+        assert_eq!(rect[0].pos, (0.5, 0.0));
+        assert_eq!(rect[1].pos, (0.0, 0.5));
+        assert_eq!(rect[2].pos, (0.5, 1.0));
+        assert_eq!(rect[3].pos, (1.0, 0.5));
+        let hex = connection_sites_for("hexagon", &[]);
+        assert_eq!(hex[1].pos, (0.0, 0.5), "left vertex");
+        assert_eq!(hex[3].pos, (1.0, 0.5), "right vertex");
+    }
+
+    #[test]
+    fn opposing_sides_crank_at_the_gap_midpoint_and_close_gaps_go_around() {
+        // S -> N, gap 140 (>= 2 stubs): middle segment at the midpoint.
+        let r = connector_route_full(RouteSpec {
+            kind: ConnectorKind::Elbow,
+            s: (160.0, 100.0),
+            e: (300.0, 240.0),
+            sd: (0.0, 1.0),
+            ed: (0.0, -1.0),
+            bend: None,
+            waypoints: &[],
+            bounds: [Some((100.0, 40.0, 120.0, 60.0)), Some((240.0, 240.0, 120.0, 60.0))],
+        });
+        assert_eq!(r, vec![(160.0, 100.0), (160.0, 170.0), (300.0, 170.0), (300.0, 240.0)]);
+        // Gap 20 (< 2 stubs) with the boxes overlapping sideways: the
+        // route goes around a side instead of cranking between them, and
+        // stays within five segments.
+        let r = connector_route_full(RouteSpec {
+            kind: ConnectorKind::Elbow,
+            s: (160.0, 100.0),
+            e: (220.0, 120.0),
+            sd: (0.0, 1.0),
+            ed: (0.0, -1.0),
+            bend: None,
+            waypoints: &[],
+            bounds: [Some((100.0, 40.0, 120.0, 60.0)), Some((160.0, 120.0, 120.0, 60.0))],
+        });
+        assert!(r.len() - 1 <= MAX_CONNECTOR_SEGMENTS, "{r:?}");
+        for w in r.windows(2) {
+            assert!(!segment_crosses_box(w[0], w[1], (100.0, 40.0, 120.0, 60.0)), "{r:?}");
+            assert!(!segment_crosses_box(w[0], w[1], (160.0, 120.0, 120.0, 60.0)), "{r:?}");
+        }
+        // Aligned facing sides: one straight segment.
+        let r = connector_route(ConnectorKind::Elbow, (160.0, 100.0), (160.0, 240.0), (0.0, 1.0), (0.0, -1.0), None);
+        assert_eq!(r.len(), 2, "{r:?}");
+    }
+
+    #[test]
+    fn automatic_routes_never_exceed_five_segments() {
+        // Every side pair between two boxes in a few relative positions,
+        // including back-to-back loops and same-side U routes.
+        let a = (100.0, 100.0, 120.0, 60.0);
+        for b in [(100.0, 300.0, 120.0, 60.0), (300.0, 300.0, 120.0, 60.0), (100.0, 40.0, 120.0, 60.0), (260.0, 110.0, 120.0, 60.0)] {
+            for si in 0..4u8 {
+                for ei in 0..4u8 {
+                    let site = |bx: (f32, f32, f32, f32), idx: u8| {
+                        let (fx, fy) = connection_sites_for("rect", &[])[idx as usize].pos;
+                        (bx.0 + fx * bx.2, bx.1 + fy * bx.3)
+                    };
+                    let r = connector_route_full(RouteSpec {
+                        kind: ConnectorKind::Elbow,
+                        s: site(a, si),
+                        e: site(b, ei),
+                        sd: site_dir_for("rect", &[], si),
+                        ed: site_dir_for("rect", &[], ei),
+                        bend: None,
+                        waypoints: &[],
+                        bounds: [Some(a), Some(b)],
+                    });
+                    assert!(r.len() - 1 <= MAX_CONNECTOR_SEGMENTS, "{si}->{ei} {b:?} {r:?}");
+                }
+            }
+        }
+        // Merging a legacy over-long route keeps the endpoints.
+        let long: Vec<Pt> = (0..9).map(|i| (i as f32 * 20.0, if i % 2 == 0 { 0.0 } else { 40.0 })).collect();
+        let capped = cap_route_points(&long, MAX_CONNECTOR_SEGMENTS + 1);
+        assert_eq!(capped.len(), MAX_CONNECTOR_SEGMENTS + 1);
+        assert_eq!(capped.first(), long.first());
+        assert_eq!(capped.last(), long.last());
+    }
+
+    #[test]
+    fn curved_smooths_the_skeleton_and_cuts_inside_bends() {
+        // Skeleton bends are control points: the curve does not pass
+        // through a manual bend, and leaves perpendicular to the side.
+        fn spec<'a>(waypoints: &'a [Pt]) -> RouteSpec<'a> {
+            RouteSpec {
+                kind: ConnectorKind::Curved,
+                s: (160.0, 100.0),
+                e: (300.0, 240.0),
+                sd: (0.0, 1.0),
+                ed: (0.0, -1.0),
+                bend: None,
+                waypoints,
+                bounds: [None, None],
+            }
+        }
+        let bend = (160.0, 170.0);
+        let bends = [bend, (300.0, 170.0)];
+        let r = connector_route_full(spec(&bends));
+        assert_eq!(r.first(), Some(&(160.0, 100.0)));
+        assert_eq!(r.last(), Some(&(300.0, 240.0)));
+        assert!(r.iter().all(|q| (q.0 - bend.0).abs() > 1.0 || (q.1 - bend.1).abs() > 1.0), "curve cuts inside the bend: {r:?}");
+        // First sampled step heads down (perpendicular to the bottom side).
+        assert!(r[1].1 - r[0].1 > 4.0 * (r[1].0 - r[0].0).abs(), "{r:?}");
+        // Automatic curved shares the elbow skeleton (midpoint crank).
+        let skel = connector_skeleton(RouteSpec { kind: ConnectorKind::Curved, ..spec(&[]) });
+        assert_eq!(skel, vec![(160.0, 100.0), (160.0, 170.0), (300.0, 170.0), (300.0, 240.0)]);
+        // Straight connectors never gain bends.
+        let r = connector_route_full(RouteSpec {
+            kind: ConnectorKind::Straight,
+            s: (0.0, 0.0),
+            e: (100.0, 50.0),
+            sd: (1.0, 0.0),
+            ed: (-1.0, 0.0),
+            bend: None,
+            waypoints: &[(50.0, 90.0)],
+            bounds: [None, None],
+        });
+        assert_eq!(r, vec![(0.0, 0.0), (100.0, 50.0)]);
+    }
+
     #[test]
     fn unknown_preset_is_none() {
         assert!(preset_subpaths("noSuchShape", &[]).is_none());

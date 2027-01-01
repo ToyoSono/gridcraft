@@ -426,3 +426,43 @@ fn dragging_a_connector_segment_adds_manual_bends() {
     let route = sh.connector_route(conn).unwrap();
     assert!(route.iter().any(|p| p.1 > mid_y + 20.0), "middle segment moved down: {route:?}");
 }
+
+#[test]
+fn selected_connector_has_no_frame_or_resize_handles() {
+    let mut session = Session::new();
+    session.new_workbook();
+    let a =
+        session.execute("insert.shape", json!({"preset": "rect", "at": "C3", "width": 140, "height": 60})).unwrap()["shape"].as_u64().unwrap() as u32;
+    let b = session.execute("insert.shape", json!({"preset": "rect", "at": "F10", "width": 140, "height": 60})).unwrap()["shape"].as_u64().unwrap()
+        as u32;
+    let c =
+        session.execute("insert.connector", json!({"type": "elbow", "start": {"id": a, "idx": 2}, "end": {"id": b, "idx": 0}})).unwrap()["connector"]
+            .as_u64()
+            .unwrap() as u32;
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(gridcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1200.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut SheetApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            SheetApp::new(session, Default::default()),
+        );
+    h.run_steps(4);
+    let obj = gridcraft_engine::model::ObjRef::new(gridcraft_engine::model::ObjKind::Shape, c);
+    h.state_mut().selected_objects = vec![obj];
+    h.run_steps(2);
+    let app = h.state();
+    let sh = app.session.doc().unwrap().wb.active().unwrap();
+    // No rotation/resize frame for a connector, unlike a plain shape.
+    assert_eq!(gridcraft_ui_egui::chartview::frame_of(sh, obj), (0.0, false, false));
+    let shape_obj = gridcraft_engine::model::ObjRef::new(gridcraft_engine::model::ObjKind::Shape, a);
+    assert_eq!(gridcraft_ui_egui::chartview::frame_of(sh, shape_obj), (0.0, true, true));
+    // Pressing where a bounding-box corner handle would be grabs nothing.
+    let geo = Geo::new(sh, app.grid.rect.unwrap(), app.view().scroll);
+    let corner = rect(&h, c).left_top();
+    assert!(gridcraft_ui_egui::chartview::selected_handle(app, &geo, sh, corner).is_none());
+    assert!(gridcraft_ui_egui::chartview::selected_rotate(app, &geo, sh, corner).is_none());
+}

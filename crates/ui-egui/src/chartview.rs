@@ -468,7 +468,8 @@ pub(crate) fn screen_to_sheet(geo: &Geo, sh: &Sheet, p: Pos2) -> (f32, f32) {
 pub(crate) fn snap_site(geo: &Geo, sh: &Sheet, q: (f32, f32), reach: f32) -> Option<gridcraft_engine::model::Glue> {
     let mut best: Option<(f32, gridcraft_engine::model::Glue)> = None;
     for sp in sh.shapes.iter().filter(|s| !s.is_connector() && s.kind != ShapeKind::Ink && s.kind != ShapeKind::Icon) {
-        for idx in 0..8u8 {
+        for idx in 0..sh.site_count(sp.id).min(256) {
+            let idx = idx as u8;
             if let Some(site) = sh.site_pos(sp.id, idx) {
                 let d = ((site.0 - q.0).powi(2) + (site.1 - q.1).powi(2)).sqrt() * geo.z;
                 if d <= reach && best.is_none_or(|(bd, _)| d < bd) {
@@ -500,8 +501,8 @@ fn paint_connector_handles(app: &SheetApp, p: &Painter, geo: &Geo, sh: &Sheet) {
             if hover.is_some_and(|h| !r.expand(28.0).contains(h)) {
                 continue;
             }
-            for idx in 0..8u8 {
-                if let Some(site) = sh.site_pos(sp.id, idx) {
+            for idx in 0..sh.site_count(sp.id).min(256) {
+                if let Some(site) = sh.site_pos(sp.id, idx as u8) {
                     let c = sheet_to_screen(geo, sh, site);
                     p.circle_filled(c, 4.0, Color32::WHITE);
                     p.circle_stroke(c, 4.0, Stroke::new(1.5, accent));
@@ -518,14 +519,20 @@ fn paint_connector_handles(app: &SheetApp, p: &Painter, geo: &Geo, sh: &Sheet) {
                     p.circle_filled(cpos, 5.0, accent);
                     p.circle_stroke(cpos, 5.0, Stroke::new(1.5, Color32::WHITE));
                 }
-                if c.kind == gridcraft_engine::model::ConnectorKind::Elbow
-                    && let Some(route) = sh.connector_route(sp)
+                if c.kind != gridcraft_engine::model::ConnectorKind::Straight
+                    && let Some(route) = sh.connector_skeleton(sp)
                 {
                     // Every segment carries a drag handle at its midpoint
                     // (dragging it moves the segment and makes bends), and
                     // every bend point a small circle (drag to move,
-                    // double-click to remove).
-                    for seg in route.windows(2) {
+                    // double-click to remove). At the five-segment Excel
+                    // limit the end segments show no handle: dragging one
+                    // would add a sixth segment, which is refused.
+                    let segments = route.len().saturating_sub(1);
+                    for (i, seg) in route.windows(2).enumerate() {
+                        if segments >= gridcraft_engine::model::preset::MAX_CONNECTOR_SEGMENTS && (i == 0 || i + 1 == segments) {
+                            continue;
+                        }
                         let mid = sheet_to_screen(geo, sh, ((seg[0].0 + seg[1].0) / 2.0, (seg[0].1 + seg[1].1) / 2.0));
                         p.rect_filled(Rect::from_center_size(mid, vec2(9.0, 9.0)), 2.0, Color32::WHITE);
                         p.rect_stroke(Rect::from_center_size(mid, vec2(9.0, 9.0)), 2.0, Stroke::new(1.5, accent), StrokeKind::Inside);
@@ -703,6 +710,12 @@ pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Wor
     // rotation handle shows only for a single selection.
     let single = app.selected_objects.len() == 1;
     for o in &app.selected_objects {
+        // A selected connector shows no outer frame or bounding box, as
+        // in Excel: only its line and the endpoint/bend handles painted
+        // below.
+        if sh.shapes.iter().any(|s| s.id == o.id && s.is_connector()) {
+            continue;
+        }
         let Some(r) = object_rect(geo, sh, *o).filter(|r| r.intersects(p.clip_rect())) else { continue };
         let start = p.add(egui::Shape::Noop);
         let (deg, rotates, resizes) = frame_of(sh, *o);
@@ -819,6 +832,9 @@ pub fn slicer_click(geo: &Geo, sh: &Sheet, wb: &Workbook, si: usize, p: Pos2) ->
 /// resize handles (an ink stroke shows neither).
 pub fn frame_of(sh: &Sheet, o: ObjRef) -> (f32, bool, bool) {
     match sh.shapes.iter().find(|s| o.kind == ObjKind::Shape && s.id == o.id) {
+        // Connectors have no frame, rotation or resize handles; their
+        // endpoints and bends are dragged directly.
+        Some(s) if s.is_connector() => (0.0, false, false),
         Some(s) => (s.rotation, s.kind != ShapeKind::Ink, s.kind != ShapeKind::Ink),
         None => (0.0, false, true),
     }

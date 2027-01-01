@@ -3149,3 +3149,54 @@ fn connector_route_topology_is_stable_across_shape_moves() {
     let r2 = route_of(&s);
     assert_eq!(r2.len(), r1.len(), "group move keeps topology: {r1:?} -> {r2:?}");
 }
+
+#[test]
+fn connector_bends_cap_at_five_segments_and_glue_needs_a_real_site() {
+    let mut s = s();
+    let a = id_of(&s.execute("insert.shape", json!({"preset": "hexagon", "at": "C2", "width": 120, "height": 60})).unwrap(), "shape");
+    let b = id_of(&s.execute("insert.shape", json!({"preset": "rect", "at": "C10", "width": 120, "height": 60})).unwrap(), "shape");
+    let funnel = id_of(&s.execute("insert.shape", json!({"preset": "funnel", "at": "E2", "width": 120, "height": 60})).unwrap(), "shape");
+    // A funnel has no connection sites; a rectangle has four.
+    assert!(s.execute("insert.connector", json!({"type": "elbow", "start": {"id": funnel, "idx": 0}, "end": {"id": b, "idx": 0}})).is_err());
+    assert!(s.execute("insert.connector", json!({"type": "elbow", "start": {"id": b, "idx": 4}, "end": {"id": a, "idx": 0}})).is_err());
+    // Hexagon site 4 is a vertex and glues fine.
+    let c = id_of(
+        &s.execute("insert.connector", json!({"type": "elbow", "start": {"id": a, "idx": 4}, "end": {"id": b, "idx": 0}})).unwrap(),
+        "connector",
+    );
+    let sh = sheet(&s, 0);
+    let conn = sh.shapes.iter().find(|x| x.id == c).unwrap();
+    assert_eq!(sh.connector_endpoints(conn).unwrap().0, sh.site_pos(a, 4).unwrap());
+    // Five segments of manual bends are accepted; a sixth is refused and
+    // the previous route is left in place.
+    let five = json!([[140.0, 20.0], [140.0, 162.0], [320.0, 162.0]]);
+    s.execute("connector.setRoute", json!({"id": c, "waypoints": five})).unwrap();
+    let sh = sheet(&s, 0);
+    let conn = sh.shapes.iter().find(|x| x.id == c).unwrap();
+    assert_eq!(sh.connector_skeleton(conn).unwrap().len() - 1, 5);
+    let six = json!([[140.0, 20.0], [140.0, 90.0], [320.0, 90.0], [320.0, 162.0]]);
+    let err = s.execute("connector.setRoute", json!({"id": c, "waypoints": six})).unwrap_err();
+    assert!(err.to_string().contains("at most 5 segments"), "{err}");
+    let sh = sheet(&s, 0);
+    let conn = sh.shapes.iter().find(|x| x.id == c).unwrap();
+    assert_eq!(conn.format.connector.as_ref().unwrap().waypoints.len(), 3, "refused bends not stored");
+    // Straight connectors take no bends, at insert or later.
+    assert!(s.execute("insert.connector", json!({"type": "straight", "x1": 0, "y1": 0, "x2": 100, "y2": 50, "waypoints": [[50.0, 90.0]]})).is_err());
+    let straight = id_of(
+        &s.execute("insert.connector", json!({"type": "straight", "start": {"id": a, "idx": 3}, "end": {"id": b, "idx": 1}})).unwrap(),
+        "connector",
+    );
+    assert!(s.execute("connector.setRoute", json!({"id": straight, "waypoints": [[50.0, 90.0]]})).is_err());
+    // Curved connectors share the cap and smooth their skeleton.
+    let curved = id_of(
+        &s.execute("insert.connector", json!({"type": "curved", "start": {"id": a, "idx": 2}, "end": {"id": b, "idx": 0}})).unwrap(),
+        "connector",
+    );
+    assert!(s.execute("connector.setRoute", json!({"id": curved, "waypoints": six})).is_err());
+    s.execute("connector.setRoute", json!({"id": curved, "waypoints": [[188.0, 120.0], [320.0, 120.0]]})).unwrap();
+    let sh = sheet(&s, 0);
+    let conn = sh.shapes.iter().find(|x| x.id == curved).unwrap();
+    let route = sh.connector_route(conn).unwrap();
+    assert!(route.len() > 6, "sampled curve: {route:?}");
+    assert!(route.iter().all(|q| (q.0 - 320.0).abs() > 1.0 || (q.1 - 120.0).abs() > 1.0), "curve cuts inside the bend");
+}

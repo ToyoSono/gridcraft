@@ -349,7 +349,7 @@ fn reconstruct_connector_routes(sheet: &mut Sheet) {
     let mut changed = false;
     for (id, pts, segments) in reconstructed {
         let Some(sh) = sheet.shapes.iter().find(|x| x.id == id) else { continue };
-        let auto = sheet.connector_route(sh).unwrap_or_default();
+        let auto = sheet.connector_skeleton(sh).unwrap_or_default();
         let auto_interior: Vec<(f32, f32)> = if auto.len() > 2 { auto[1..auto.len() - 1].to_vec() } else { Vec::new() };
         let differs =
             pts.len() != auto_interior.len() || pts.iter().zip(&auto_interior).any(|(a, b)| (a.0 - b.0).abs() > 3.0 || (a.1 - b.1).abs() > 3.0);
@@ -384,7 +384,7 @@ fn connector_preset_units(prst: &str, adj: &[f64]) -> Vec<(f32, f32)> {
     let a = |i: usize| adj.get(i).copied().unwrap_or(0.5) as f32;
     let n: u32 = prst.chars().last().and_then(|c| c.to_digit(10)).unwrap_or(3);
     match n {
-        2 => vec![(1.0, 0.0)],
+        2 => vec![(a(0), 0.0)],
         4 => vec![(a(0), 0.0), (a(0), a(1)), (1.0, a(1))],
         5 => vec![(a(0), 0.0), (a(0), a(1)), (a(2), a(1)), (a(2), 1.0)],
         _ => vec![(a(0), 0.0), (a(0), 1.0)],
@@ -497,16 +497,15 @@ fn connector_xlsx_form(kind: ConnectorKind, route: &[(f32, f32)]) -> ConnectorFo
         // still writes as bent/curvedConnector3, so Excel keeps it an elbow.
         (format!("{prefix}3"), vec![0.5])
     } else {
-        // Interior points, capped at the four a bentConnector5 can hold.
-        let interior: Vec<(f32, f32)> = if route.len() - 2 <= 4 {
-            route[1..route.len() - 1].to_vec()
-        } else {
-            vec![route[1], route[2], route[route.len() - 3], route[route.len() - 2]]
-        };
+        // Interior points, merged down to the four a bentConnector5 can
+        // hold when a legacy route has more bends (least-deviation bends
+        // go first; the glue below is unaffected).
+        let capped = gridcraft_model::preset::cap_orthogonal_route(route, gridcraft_model::preset::MAX_CONNECTOR_SEGMENTS + 1);
+        let interior: Vec<(f32, f32)> = capped[1..capped.len() - 1].to_vec();
         let segments = interior.len() + 1;
         let units: Vec<(f32, f32)> = interior.iter().map(|q| unit(*q)).collect();
         let adj: Vec<f64> = match segments {
-            2 => Vec::new(),
+            2 => vec![f64::from(units[0].0)],
             4 => vec![f64::from(units[0].0), f64::from(units[1].1)],
             5 => vec![f64::from(units[0].0), f64::from(units[1].1), f64::from(units[2].0)],
             _ => vec![f64::from(units[0].0)],
@@ -518,25 +517,10 @@ fn connector_xlsx_form(kind: ConnectorKind, route: &[(f32, f32)]) -> ConnectorFo
     ConnectorForm { name, adj, flip_h, flip_v, rotation, placed, off, ext }
 }
 
-/// The XLSX form for a connector shape and its route. Curved routes are
-/// sampled; their bends are the waypoints (or the stub points), routed as
-/// an elbow for preset purposes.
+/// The XLSX form for a connector shape and its skeleton route (for a
+/// curved connector, the bends its curve smooths around).
 fn connector_form_for(c: &Connector, route: &[(f32, f32)]) -> ConnectorForm {
-    if c.kind == ConnectorKind::Curved && route.len() >= 2 {
-        let bend_route = gridcraft_model::preset::connector_route_full(gridcraft_model::preset::RouteSpec {
-            kind: ConnectorKind::Elbow,
-            s: route[0],
-            e: route[route.len() - 1],
-            sd: c.start.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx)),
-            ed: c.end.map_or((0.0, 0.0), |g| gridcraft_model::preset::site_dir(g.idx)),
-            bend: c.bend,
-            waypoints: &c.waypoints,
-            bounds: [None, None],
-        });
-        connector_xlsx_form(c.kind, &bend_route)
-    } else {
-        connector_xlsx_form(c.kind, route)
-    }
+    connector_xlsx_form(c.kind, route)
 }
 
 fn read_shape(obj: &El, anchor: Anchor, theme: Option<&OutlineTheme>) -> Option<Shape> {
@@ -648,7 +632,7 @@ fn read_shape(obj: &El, anchor: Anchor, theme: Option<&OutlineTheme>) -> Option<
         let glue = |tag: &str| {
             obj.path(&["nvCxnSpPr", "cNvCxnSpPr", tag]).and_then(|c| {
                 let id = c.attr("id")?.trim().parse::<u32>().ok()?;
-                let idx = c.attr("idx").and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0).min(7);
+                let idx = c.attr("idx").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(255) as u8;
                 Some(Glue { id, idx })
             })
         };
@@ -1075,7 +1059,7 @@ pub fn write_drawing(sheet: &Sheet, theme: &Theme, objs: &[Obj<'_>]) -> String {
                 }
             }
             Obj::Shape(sh) => {
-                let route = sheet.connector_route(sh);
+                let route = sheet.connector_skeleton(sh);
                 let ink_xml = ink::write(sh, theme, id, name);
                 // A connector anchors on its endpoint-to-endpoint frame,
                 // not the route bounding box its model anchor holds, so
@@ -1093,7 +1077,7 @@ pub fn write_drawing(sheet: &Sheet, theme: &Theme, objs: &[Obj<'_>]) -> String {
                     xml
                 } else {
                     let mut s = String::new();
-                    write_plain_shape(&mut s, sh, id, name, theme, route);
+                    write_plain_shape(&mut s, sheet, sh, id, name, theme, route);
                     s
                 };
                 if let Some(object) = parse_craft_fragment(&xml) {
@@ -1142,7 +1126,7 @@ fn write_shape_line(s: &mut String, sh: &Shape, theme: &Theme) {
     }
 }
 
-fn write_plain_shape(s: &mut String, sh: &Shape, id: u64, name: usize, theme: &Theme, route: Option<Vec<(f32, f32)>>) {
+fn write_plain_shape(s: &mut String, sheet: &Sheet, sh: &Shape, id: u64, name: usize, theme: &Theme, route: Option<Vec<(f32, f32)>>) {
     let (prst, tx) = match sh.kind {
         ShapeKind::Rectangle => ("rect", false),
         ShapeKind::RoundedRectangle => ("roundRect", false),
@@ -1194,9 +1178,16 @@ fn write_plain_shape(s: &mut String, sh: &Shape, id: u64, name: usize, theme: &T
     if let Some(c) = &sh.format.connector {
         // A connector: `xdr:cxnSp` with glue (`a:stCxn`/`a:endCxn` name the
         // shape by its written `cNvPr` id, model id + 1) and flips.
+        // Glue is written faithfully (shape id + site index) so Excel
+        // keeps the connector attached when the shape moves. Glue naming
+        // a site the target preset does not have (a funnel has none) is
+        // omitted rather than written as an index Excel would resolve
+        // to a different point.
         let glue = |tag: &str, g: Option<Glue>| match g {
-            Some(g) => format!("<a:{tag} id=\"{}\" idx=\"{}\"/>", u64::from(g.id) + 1, g.idx),
-            None => String::new(),
+            Some(g) if usize::from(g.idx) < sheet.site_count(g.id) => {
+                format!("<a:{tag} id=\"{}\" idx=\"{}\"/>", u64::from(g.id) + 1, g.idx)
+            }
+            _ => String::new(),
         };
         // `a:off`/`a:ext` name the same endpoint frame the anchor does
         // (a real position, not 0,0), so every reader that trusts the

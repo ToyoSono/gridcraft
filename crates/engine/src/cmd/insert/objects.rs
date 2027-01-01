@@ -205,7 +205,7 @@ fn glue_param(p: &Json, key: &str) -> Option<Option<gridcraft_model::Glue>> {
         Some(Json::Null) => Some(None),
         Some(v) => {
             let id = v.get("id").and_then(Json::as_u64).and_then(|i| u32::try_from(i).ok())?;
-            let idx = v.get("idx").and_then(Json::as_u64).unwrap_or(3).min(7) as u8;
+            let idx = v.get("idx").and_then(Json::as_u64).unwrap_or(3).min(255) as u8;
             Some(Some(gridcraft_model::Glue { id, idx }))
         }
     }
@@ -223,6 +223,59 @@ fn waypoints_param(p: &Json) -> Option<Vec<(f32, f32)>> {
             Some((a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32))
         })
         .collect()
+}
+
+/// A glue target must be a non-connector shape that actually has the
+/// named connection site (a funnel has none, a rectangle four, and so on).
+fn check_glue(cmd: &str, sh: &gridcraft_model::Sheet, g: gridcraft_model::Glue) -> Result<()> {
+    if !sh.shapes.iter().any(|x| x.id == g.id && !x.is_connector()) {
+        return Err(bad(cmd, "glued shape does not exist"));
+    }
+    if usize::from(g.idx) >= sh.site_count(g.id) {
+        return Err(bad(cmd, "the glued shape has no such connection site"));
+    }
+    Ok(())
+}
+
+/// Segments the elbow/curved skeleton through `waypoints` would have.
+fn skeleton_segments(
+    sh: &gridcraft_model::Sheet,
+    kind: gridcraft_model::ConnectorKind,
+    s: (f32, f32),
+    e: (f32, f32),
+    start: Option<gridcraft_model::Glue>,
+    end: Option<gridcraft_model::Glue>,
+    waypoints: &[(f32, f32)],
+) -> usize {
+    let route = gridcraft_model::preset::connector_skeleton(gridcraft_model::preset::RouteSpec {
+        kind,
+        s,
+        e,
+        sd: start.map_or((0.0, 0.0), |g| sh.site_dir(g.id, g.idx)),
+        ed: end.map_or((0.0, 0.0), |g| sh.site_dir(g.id, g.idx)),
+        bend: None,
+        waypoints,
+        bounds: [start.and_then(|g| sh.shape_box(g.id)), end.and_then(|g| sh.shape_box(g.id))],
+    });
+    route.len().saturating_sub(1)
+}
+
+/// Manual bends are refused when they would take an elbow/curved
+/// connector past five segments (Excel's bent/curvedConnector5 limit),
+/// and straight connectors take no bends at all. `allow` is the segment
+/// count already present, so a legacy over-long route can still be
+/// shortened bend by bend.
+fn check_waypoints(cmd: &str, kind: gridcraft_model::ConnectorKind, segments: usize, allow: usize) -> Result<()> {
+    if kind == gridcraft_model::ConnectorKind::Straight && segments > 0 {
+        return Err(bad(cmd, "straight connectors cannot have bends"));
+    }
+    if segments > allow.max(gridcraft_model::preset::MAX_CONNECTOR_SEGMENTS) {
+        return Err(bad(
+            cmd,
+            format!("a connector can have at most {} segments (Excel's limit); remove a bend first", gridcraft_model::preset::MAX_CONNECTOR_SEGMENTS),
+        ));
+    }
+    Ok(())
 }
 
 /// `insert.connector`: a straight/elbow/curved connector between sheet points
@@ -249,9 +302,17 @@ pub(super) fn insert_connector(s: &mut Session, p: &Json) -> Result<Json> {
     let start = glue_param(p, "start").flatten();
     let end = glue_param(p, "end").flatten();
     for g in [start, end].into_iter().flatten() {
-        if !sh.shapes.iter().any(|x| x.id == g.id && !x.is_connector()) {
-            return Err(bad("insert.connector", "glued shape does not exist"));
+        check_glue("insert.connector", sh, g)?;
+    }
+    let waypoints = match waypoints_param(p) {
+        Some(w) => w,
+        None if p.get("waypoints").is_some() => {
+            return Err(bad("insert.connector", "`waypoints` must be [[x, y], …] with at most 64 bends"));
         }
+        None => Vec::new(),
+    };
+    if kind == ConnectorKind::Straight && !waypoints.is_empty() {
+        return Err(bad("insert.connector", "straight connectors cannot have bends"));
     }
     let at = cell_param(s, p, "at")?.unwrap_or(d.selection.active);
     let (bx, by) = (sh.col_left(at.col) as f32, sh.row_top(at.row) as f32);
@@ -263,6 +324,7 @@ pub(super) fn insert_connector(s: &mut Session, p: &Json) -> Result<Json> {
     if let Some(g) = end {
         p2 = sh.site_pos(g.id, g.idx).unwrap_or(p2);
     }
+    check_waypoints("insert.connector", kind, if waypoints.is_empty() { 0 } else { skeleton_segments(sh, kind, p1, p2, start, end, &waypoints) }, 0)?;
     let id = s.next_object_id();
     let mut anchor = Anchor { cell: at, dx: 0.0, dy: 0.0, width: 0.0, height: 0.0, mode: Default::default() };
     sh.set_anchor_box(&mut anchor, (p1.0.min(p2.0), p1.1.min(p2.1), (p2.0 - p1.0).abs(), (p2.1 - p1.1).abs()));
@@ -283,7 +345,7 @@ pub(super) fn insert_connector(s: &mut Session, p: &Json) -> Result<Json> {
                 head_start: head("headStart", ArrowHead::None)?,
                 head_end: head("headEnd", ArrowHead::Arrow)?,
                 bend: f64_param(p, "bend").map(|v| v as f32),
-                waypoints: waypoints_param(p).unwrap_or_default(),
+                waypoints,
                 start_pt: Some(p1),
                 end_pt: Some(p2),
                 ..Default::default()
@@ -317,10 +379,8 @@ pub(super) fn connector_set_end(s: &mut Session, p: &Json) -> Result<Json> {
     let shape = sh.shapes.iter().find(|x| x.id == id && x.is_connector()).ok_or_else(|| bad("connector.setEnd", "no such connector"))?;
     let (cur_s, cur_e) = sh.connector_endpoints(shape).unwrap_or(((0.0, 0.0), (0.0, 0.0)));
     let glue = glue_param(p, "glue");
-    if let Some(Some(g)) = glue
-        && !sh.shapes.iter().any(|x| x.id == g.id && !x.is_connector())
-    {
-        return Err(bad("connector.setEnd", "glued shape does not exist"));
+    if let Some(Some(g)) = glue {
+        check_glue("connector.setEnd", sh, g)?;
     }
     let target = match (f64_param(p, "x"), f64_param(p, "y")) {
         (Some(x), Some(y)) => (x as f32, y as f32),
@@ -388,8 +448,12 @@ pub(super) fn connector_set_route(s: &mut Session, p: &Json) -> Result<Json> {
     if sh.is_protected() {
         return Err(EngineError::Other(PROTECTED.into()));
     }
-    if !sh.shapes.iter().any(|x| x.id == id && x.is_connector()) {
-        return Err(bad("connector.setRoute", "no such connector"));
+    let shape = sh.shapes.iter().find(|x| x.id == id && x.is_connector()).ok_or_else(|| bad("connector.setRoute", "no such connector"))?;
+    if let Some(c) = &shape.format.connector {
+        let (s, e) = sh.connector_endpoints(shape).unwrap_or(((0.0, 0.0), (0.0, 0.0)));
+        let current = sh.connector_skeleton(shape).map_or(0, |r| r.len().saturating_sub(1));
+        let segments = if waypoints.is_empty() { 0 } else { skeleton_segments(sh, c.kind, s, e, c.start, c.end, &waypoints) };
+        check_waypoints("connector.setRoute", c.kind, segments, current)?;
     }
     edit(s, |cx| {
         let sh = cx.sheet_mut(sheet)?;
@@ -1729,6 +1793,11 @@ fn apply_preset_connector_format(
             if c.kind != t {
                 c.route.clear();
                 c.route_box = None;
+                // Straight connectors have no bends to keep.
+                if t == gridcraft_model::ConnectorKind::Straight {
+                    c.waypoints.clear();
+                    c.bend = None;
+                }
             }
             c.kind = t;
         }
