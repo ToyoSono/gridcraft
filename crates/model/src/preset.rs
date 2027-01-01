@@ -207,7 +207,7 @@ fn star(n: usize, inner: f32, jitter: f32) -> Poly {
         .map(|i| {
             let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / n as f32;
             let r = if i % 2 == 0 { 0.5 } else { 0.5 * inner };
-            let r = r * (1.0 + jitter * ((i * 37 % 5) as f32 - 2.0) / 2.0);
+            let r = (r * (1.0 + jitter * ((i * 37 % 5) as f32 - 2.0) / 2.0)).min(0.5);
             (0.5 + r * a.cos(), 0.5 + r * a.sin())
         })
         .collect()
@@ -304,7 +304,7 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             one(map(&p, |(x, y)| {
                 let (dx, dy) = (x - 0.5, y - 0.5);
                 let c = std::f32::consts::FRAC_1_SQRT_2;
-                (0.5 + (dx - dy) * c * 1.2, 0.5 + (dx + dy) * c * 1.2)
+                (0.5 + (dx - dy) * c * 1.04, 0.5 + (dx + dy) * c * 1.04)
             }))
         }
         "mathDivide" => {
@@ -626,7 +626,7 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
                 (0.32, 0.72),
                 (0.5, 0.72),
                 (0.2, 1.0),
-                (-0.1, 0.72),
+                (0.0, 0.72),
                 (0.08, 0.72),
             ]))
         }
@@ -2045,6 +2045,13 @@ mod tests {
         for p in PRESETS {
             let subs = preset_subpaths(p.name, &[]).unwrap_or_else(|| panic!("no geometry for {}", p.name));
             assert!(subs.iter().all(|s| s.len() >= 3), "{}", p.name);
+            assert!(
+                subs.iter()
+                    .flatten()
+                    .all(|q| q.0.is_finite() && q.1.is_finite() && (-0.001..=1.001).contains(&q.0) && (-0.001..=1.001).contains(&q.1)),
+                "geometry outside unit box: {}",
+                p.name
+            );
             let (pts, tris) = triangulate_subpaths(&subs);
             assert!(!tris.is_empty(), "no triangles for {}", p.name);
             assert!(tris.iter().all(|t| t.iter().all(|&i| i < pts.len())), "{}", p.name);
