@@ -359,6 +359,35 @@ fn hexagon_vertex_curved_and_funnel_glue_export() {
     );
 }
 
+/// ECMA-376 site order: hexagon idx 1 is the right-bottom vertex and is
+/// written as-is; an out-of-range idx (e.g. 7, from a file saved before
+/// the spec order was adopted) is omitted instead of written, so Excel
+/// does not repair the drawing and the end stays at its free position.
+#[test]
+fn hexagon_spec_idx_written_and_out_of_range_idx_omitted() {
+    let mut wb = Workbook::new();
+    let sh = std::sync::Arc::make_mut(&mut wb.sheets[0]);
+    sh.shapes.push(shape(5, "hexagon", "B2", ""));
+    sh.shapes.push(shape(6, "rect", "B8", ""));
+    for (id, idx) in [(8, 1u8), (9, 7u8)] {
+        let mut conn = shape(id, "", "B4", "");
+        conn.kind = ShapeKind::Connector;
+        conn.format.connector = Some(Connector {
+            kind: ConnectorKind::Straight,
+            start: Some(Glue { id: 5, idx }),
+            end: Some(Glue { id: 6, idx: 0 }),
+            head_end: ArrowHead::Triangle,
+            start_pt: Some((400.0, 50.0)),
+            ..Default::default()
+        });
+        sh.shapes.push(conn);
+    }
+    sh.sync_connectors();
+    let drawing = drawing_xml(&write_xlsx(&wb).unwrap());
+    assert!(drawing.contains("<a:stCxn id=\"6\" idx=\"1\"/>"), "{drawing}");
+    assert!(!drawing.contains("idx=\"7\""), "out-of-range idx omitted: {drawing}");
+}
+
 #[test]
 fn one_bend_elbow_writes_bent_connector2_with_adj() {
     let mut wb = Workbook::new();
