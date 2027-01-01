@@ -333,9 +333,17 @@ pub(super) fn draw(app: &mut SheetApp, ui: &mut Ui) {
 /// A preset shape's outline preview inside `r` for the Shapes gallery.
 fn paint_preset_preview(p: &egui::Painter, r: egui::Rect, name: &str, color: egui::Color32) {
     use gridcraft_engine::model::preset;
+    // Rows outside the gallery's scroll viewport must not paint at all, and
+    // nothing may spill past the icon rect.
+    // Defensive: a preview icon is never larger than its gallery cell.
+    let r = egui::Rect::from_min_size(r.min, vec2(r.width().min(40.0), r.height().min(32.0)));
+    if !r.intersects(p.clip_rect()) {
+        return;
+    }
+    let p = &p.with_clip_rect(r.intersect(p.clip_rect()));
     let Some(subs) = preset::preset_subpaths(name, &[]) else { return };
     let (pts, tris) = preset::triangulate_subpaths(&subs);
-    let at = |q: (f32, f32)| egui::pos2(r.left() + q.0 * r.width(), r.top() + q.1 * r.height());
+    let at = |q: (f32, f32)| egui::pos2(r.left() + q.0.clamp(0.0, 1.0) * r.width(), r.top() + q.1.clamp(0.0, 1.0) * r.height());
     let mut mesh = egui::Mesh::default();
     for &q in &pts {
         mesh.colored_vertex(at(q), color.gamma_multiply(0.35));
