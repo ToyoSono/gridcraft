@@ -573,10 +573,12 @@ fn connector_handle_press(app: &mut SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) ->
             }
         }
         let Some(c) = &sp.format.connector else { continue };
-        if c.kind != gridcraft_engine::model::ConnectorKind::Elbow {
+        if c.kind == gridcraft_engine::model::ConnectorKind::Straight {
             continue;
         }
-        let Some(route) = sh.connector_route(sp) else { continue };
+        // Bend handles sit on the skeleton (for a curved connector, the
+        // bends its curve smooths around).
+        let Some(route) = sh.connector_skeleton(sp) else { continue };
         if route.len() < 3 {
             continue;
         }
@@ -586,7 +588,14 @@ fn connector_handle_press(app: &mut SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) ->
                 return true;
             }
         }
+        let segments = route.len() - 1;
         for (i, seg) in route.windows(2).enumerate() {
+            // At the five-segment limit an end-segment drag would add a
+            // sixth segment; it is not offered (the press falls through
+            // to selecting/moving, and no handle is painted there).
+            if segments >= gridcraft_engine::model::preset::MAX_CONNECTOR_SEGMENTS && (i == 0 || i + 1 == segments) {
+                continue;
+            }
             let u = crate::chartview::sheet_to_screen(geo, sh, seg[0]);
             let v = crate::chartview::sheet_to_screen(geo, sh, seg[1]);
             let mid = pos2((u.x + v.x) / 2.0, (u.y + v.y) / 2.0);
@@ -609,10 +618,10 @@ fn connector_waypoint_double_click(app: &mut SheetApp, geo: &Geo, sh: &Sheet, p:
     for o in app.selected_objects.clone() {
         let Some(sp) = sh.shapes.iter().find(|s| s.id == o.id && s.is_connector()) else { continue };
         let Some(c) = &sp.format.connector else { continue };
-        if c.kind != gridcraft_engine::model::ConnectorKind::Elbow {
+        if c.kind == gridcraft_engine::model::ConnectorKind::Straight {
             continue;
         }
-        let Some(route) = sh.connector_route(sp) else { continue };
+        let Some(route) = sh.connector_skeleton(sp) else { continue };
         if route.len() < 3 {
             continue;
         }
@@ -1251,7 +1260,11 @@ fn handle_dragging(app: &mut SheetApp, input: &InteractionInput<'_>) {
                     }
                     let revision = app.session.active().map(|d| d.revision);
                     let waypoints: Vec<_> = interior.iter().map(|q| json!([q.0, q.1])).collect();
-                    let _ = app.session.run("connector.setRoute", json!({"id": id, "waypoints": waypoints}));
+                    if let Err(e) = app.session.run("connector.setRoute", json!({"id": id, "waypoints": waypoints}))
+                        && e.to_string().contains("at most")
+                    {
+                        app.toast = Some((app.ui.language.tr("A connector can have at most 5 segments (Excel's limit)").into(), crate::now_ms()));
+                    }
                     if stepped {
                         coalesce_last_undo(app);
                     } else if app.session.active().map(|d| d.revision) != revision {
@@ -1266,7 +1279,11 @@ fn handle_dragging(app: &mut SheetApp, input: &InteractionInput<'_>) {
                     interior[index] = q;
                     let revision = app.session.active().map(|d| d.revision);
                     let waypoints: Vec<_> = interior.iter().map(|q| json!([q.0, q.1])).collect();
-                    let _ = app.session.run("connector.setRoute", json!({"id": id, "waypoints": waypoints}));
+                    if let Err(e) = app.session.run("connector.setRoute", json!({"id": id, "waypoints": waypoints}))
+                        && e.to_string().contains("at most")
+                    {
+                        app.toast = Some((app.ui.language.tr("A connector can have at most 5 segments (Excel's limit)").into(), crate::now_ms()));
+                    }
                     if stepped {
                         coalesce_last_undo(app);
                     } else if app.session.active().map(|d| d.revision) != revision {

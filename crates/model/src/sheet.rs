@@ -454,11 +454,18 @@ impl Sheet {
         a.width = b.2.max(0.0);
         a.height = b.3.max(0.0);
     }
-    /// A shape's connection-site position in sheet points.
+    /// How many connection sites a shape has (zero for a funnel, whose
+    /// preset defines none, so nothing can glue to it).
+    pub fn site_count(&self, shape_id: u32) -> usize {
+        self.shapes.iter().find(|s| s.id == shape_id).map_or(0, |sh| crate::preset::connection_sites_for(sh.preset_name(), &sh.format.adj).len())
+    }
+    /// A shape's connection-site position in sheet points, from its own
+    /// preset's site list. `None` when the shape or the site index does
+    /// not exist (a funnel, or glue naming a site this preset lacks).
     pub fn site_pos(&self, shape_id: u32, idx: u8) -> Option<(f32, f32)> {
         let sh = self.shapes.iter().find(|s| s.id == shape_id)?;
         let (x, y, w, h) = self.anchor_box(&sh.anchor);
-        let (fx, fy) = crate::preset::connection_sites()[usize::from(idx.min(7))];
+        let (fx, fy) = crate::preset::connection_sites_for(sh.preset_name(), &sh.format.adj).get(usize::from(idx))?.pos;
         // A rotated shape's sites turn with it.
         let (mut px, mut py) = (x + fx * w, y + fy * h);
         if sh.rotation != 0.0 {
@@ -501,8 +508,8 @@ impl Sheet {
     }
     /// Outward direction at a glued end, turned with its shape.
     pub fn site_dir(&self, shape_id: u32, idx: u8) -> (f32, f32) {
-        let d = crate::preset::site_dir(idx);
-        let Some(sh) = self.shapes.iter().find(|s| s.id == shape_id) else { return d };
+        let Some(sh) = self.shapes.iter().find(|s| s.id == shape_id) else { return (0.0, 0.0) };
+        let d = crate::preset::site_dir_for(sh.preset_name(), &sh.format.adj, idx);
         if sh.rotation == 0.0 {
             return d;
         }
@@ -533,6 +540,30 @@ impl Sheet {
             }
         }
         Some(crate::preset::connector_route_full(crate::preset::RouteSpec {
+            kind: c.kind,
+            s,
+            e,
+            sd,
+            ed,
+            bend: c.bend,
+            waypoints: &c.waypoints,
+            bounds,
+        }))
+    }
+    /// The orthogonal skeleton behind a connector's route (the elbow
+    /// route, or the bends a curved connector smooths), for bend handles
+    /// and XLSX export. `None` if not a connector.
+    pub fn connector_skeleton(&self, shape: &crate::features::Shape) -> Option<Vec<(f32, f32)>> {
+        let c = shape.format.connector.as_ref()?;
+        let (s, e) = self.connector_endpoints(shape)?;
+        let sd = c.start.map_or((0.0, 0.0), |g| self.site_dir(g.id, g.idx));
+        let ed = c.end.map_or((0.0, 0.0), |g| self.site_dir(g.id, g.idx));
+        let bounds = [c.start.and_then(|g| self.shape_box(g.id)), c.end.and_then(|g| self.shape_box(g.id))];
+        // A synced elbow route is its own skeleton, topology included.
+        if c.kind == crate::preset::ConnectorKind::Elbow {
+            return self.connector_route(shape);
+        }
+        Some(crate::preset::connector_skeleton(crate::preset::RouteSpec {
             kind: c.kind,
             s,
             e,

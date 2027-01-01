@@ -281,3 +281,114 @@ fn vertical_elbow_writes_quarter_turn() {
     assert_eq!(p1, sh.site_pos(5, 2).unwrap());
     assert_eq!(p2, sh.site_pos(6, 0).unwrap());
 }
+
+/// Glue-faithful export (policy A): a hexagon vertex site and a curved
+/// connector keep their site indices, a funnel (no sites) gets no glue
+/// written, and a one-bend elbow is bentConnector2 with adj1.
+#[test]
+fn hexagon_vertex_curved_and_funnel_glue_export() {
+    let mut wb = Workbook::new();
+    let sh = std::sync::Arc::make_mut(&mut wb.sheets[0]);
+    sh.shapes.push(shape(5, "hexagon", "B2", ""));
+    sh.shapes.push(shape(6, "rect", "B8", ""));
+    sh.shapes.push(shape(7, "funnel", "E2", ""));
+    let mut conn = shape(8, "", "B4", "");
+    conn.kind = ShapeKind::Connector;
+    conn.format.connector = Some(Connector {
+        kind: ConnectorKind::Elbow,
+        // Hexagon site 4 is the top-left vertex, not a bounding-box corner.
+        start: Some(Glue { id: 5, idx: 4 }),
+        end: Some(Glue { id: 6, idx: 0 }),
+        head_end: ArrowHead::Triangle,
+        ..Default::default()
+    });
+    sh.shapes.push(conn);
+    let mut curved = shape(9, "", "B4", "");
+    curved.kind = ShapeKind::Connector;
+    curved.format.connector = Some(Connector {
+        kind: ConnectorKind::Curved,
+        start: Some(Glue { id: 6, idx: 3 }),
+        end: Some(Glue { id: 5, idx: 3 }),
+        head_end: ArrowHead::Triangle,
+        waypoints: vec![(420.0, 170.0), (420.0, 50.0)],
+        ..Default::default()
+    });
+    sh.shapes.push(curved);
+    let mut funnel_conn = shape(10, "", "B4", "");
+    funnel_conn.kind = ShapeKind::Connector;
+    funnel_conn.format.connector = Some(Connector {
+        kind: ConnectorKind::Straight,
+        start: Some(Glue { id: 7, idx: 0 }),
+        end: Some(Glue { id: 6, idx: 0 }),
+        head_end: ArrowHead::Triangle,
+        start_pt: Some((400.0, 50.0)),
+        ..Default::default()
+    });
+    sh.shapes.push(funnel_conn);
+    sh.sync_connectors();
+    // The hexagon endpoint sits on the vertex (adj 0.25 of the width in).
+    let hex = sh.shapes.iter().find(|s| s.id == 8).unwrap();
+    let (p1, _) = sh.connector_endpoints(hex).unwrap();
+    assert_eq!(p1, sh.site_pos(5, 4).unwrap());
+    let (hx, _, hw, _) = sh.anchor_box(&sh.shapes[0].anchor);
+    assert!((p1.0 - (hx + hw * 0.25)).abs() < 0.01, "{p1:?}");
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let drawing = drawing_xml(&bytes);
+    assert!(drawing.contains("<a:stCxn id=\"6\" idx=\"4\"/>"), "hexagon vertex glue: {drawing}");
+    assert!(drawing.contains("curvedConnector"), "{drawing}");
+    assert!(drawing.contains("<a:endCxn id=\"6\" idx=\"3\"/>"), "curved end glue: {drawing}");
+    assert!(!drawing.contains("<a:stCxn id=\"8\""), "no glue to the funnel: {drawing}");
+
+    let (wb2, _) = read_xlsx(&bytes).unwrap();
+    let sh = &wb2.sheets[0];
+    let hex = sh
+        .shapes
+        .iter()
+        .find(|s| s.format.connector.as_ref().is_some_and(|c| c.start == Some(Glue { id: 5, idx: 4 })))
+        .expect("hexagon glue read back");
+    let (p1, _) = sh.connector_endpoints(hex).unwrap();
+    assert_eq!(p1, sh.site_pos(5, 4).unwrap());
+    let curved = sh.shapes.iter().find(|s| s.format.connector.as_ref().is_some_and(|c| c.kind == ConnectorKind::Curved)).expect("curved read back");
+    assert_eq!(curved.format.connector.as_ref().unwrap().end, Some(Glue { id: 5, idx: 3 }));
+    assert!(
+        sh.connector_skeleton(curved).unwrap().len() - 1 <= 5,
+        "skeleton {:?} waypoints {:?}",
+        sh.connector_skeleton(curved),
+        curved.format.connector.as_ref().unwrap().waypoints
+    );
+}
+
+#[test]
+fn one_bend_elbow_writes_bent_connector2_with_adj() {
+    let mut wb = Workbook::new();
+    let sh = std::sync::Arc::make_mut(&mut wb.sheets[0]);
+    sh.shapes.push(shape(5, "rect", "C2", "Upper"));
+    let mut lower = shape(6, "rect", "C10", "Lower");
+    lower.anchor.dx = 120.0;
+    sh.shapes.push(lower);
+    let mut conn = shape(8, "", "C4", "");
+    conn.kind = ShapeKind::Connector;
+    conn.format.connector = Some(Connector {
+        kind: ConnectorKind::Elbow,
+        start: Some(Glue { id: 5, idx: 3 }),
+        end: Some(Glue { id: 6, idx: 0 }),
+        head_end: ArrowHead::Triangle,
+        ..Default::default()
+    });
+    sh.shapes.push(conn);
+    sh.sync_connectors();
+    assert_eq!(sh.connector_route(&sh.shapes[2]).unwrap().len(), 3, "one bend");
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let drawing = drawing_xml(&bytes);
+    assert!(drawing.contains("bentConnector2"), "{drawing}");
+    assert!(drawing.contains("name=\"adj1\" fmla=\"val 100000\""), "{drawing}");
+
+    let (wb2, _) = read_xlsx(&bytes).unwrap();
+    let sh = &wb2.sheets[0];
+    let conn = sh.shapes.iter().find(|s| s.is_connector()).unwrap();
+    let (p1, p2) = sh.connector_endpoints(conn).unwrap();
+    assert_eq!(p1, sh.site_pos(5, 3).unwrap());
+    assert_eq!(p2, sh.site_pos(6, 0).unwrap());
+}
