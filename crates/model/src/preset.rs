@@ -225,6 +225,14 @@ fn arrow_r(head: f32, shaft: f32) -> Poly {
     let t = (1.0 - shaft) / 2.0;
     poly(&[(0.0, t), (1.0 - head, t), (1.0 - head, 0.0), (1.0, 0.5), (1.0 - head, 1.0), (1.0 - head, 1.0 - t), (0.0, 1.0 - t)])
 }
+/// A hairline subpath for an internal fold/leader line: fill is a sliver,
+/// the stroke draws the line itself.
+fn hairline(a: Pt, b: Pt) -> Poly {
+    let d = (b.0 - a.0, b.1 - a.1);
+    let l = (d.0 * d.0 + d.1 * d.1).sqrt().max(1e-6);
+    let n = (-d.1 / l * 0.0012, d.0 / l * 0.0012);
+    poly(&[a, b, (b.0 + n.0, b.1 + n.1), (a.0 + n.0, a.1 + n.1)])
+}
 fn map(p: &Poly, f: impl Fn(Pt) -> Pt) -> Poly {
     p.iter().map(|&q| f(q)).collect()
 }
@@ -270,7 +278,7 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             one(poly(&[(h, 0.0), (1.0, 0.0), (1.0 - h, 1.0), (0.0, 1.0)]))
         }
         "trapezoid" | "flowChartManualOperation" => {
-            let h = a(0, 0.2);
+            let h = a(0, 0.25);
             one(poly(&[(h, 0.0), (1.0 - h, 0.0), (1.0, 1.0), (0.0, 1.0)]))
         }
         "donut" => {
@@ -282,7 +290,7 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             Some(vec![poly(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]), poly(&[(t, t), (1.0 - t, t), (1.0 - t, 1.0 - t), (t, 1.0 - t)])])
         }
         "halfFrame" => {
-            let t = a(0, 0.25).clamp(0.01, 0.9);
+            let t = a(0, 0.33333).clamp(0.01, 0.9);
             one(poly(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (1.0 - t, 1.0), (1.0 - t, t), (0.0, t)]))
         }
         "corner" => {
@@ -294,11 +302,14 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             one(poly(&[(0.0, 1.0 - t), (1.0 - t, 0.0), (1.0, 0.0), (1.0, t), (t, 1.0), (0.0, 1.0)]))
         }
         "plus" | "mathPlus" => {
-            let t = a(0, 0.25).clamp(0.02, 0.49);
+            // mathPlus is inset in the box (its sites sit at 0.13255 /
+            // 0.86745); the plain cross fills the box.
+            let (lo, hi, t) =
+                if name == "mathPlus" { (0.13255, 0.86745, a(0, 0.2352).clamp(0.02, 0.49) / 2.0) } else { (0.0, 1.0, a(0, 0.25).clamp(0.02, 0.49)) };
             let (l, r) = (0.5 - t, 0.5 + t);
-            one(poly(&[(l, 0.0), (r, 0.0), (r, l), (1.0, l), (1.0, r), (r, r), (r, 1.0), (l, 1.0), (l, r), (0.0, r), (0.0, l), (l, l)]))
+            one(poly(&[(l, lo), (r, lo), (r, l), (hi, l), (hi, r), (r, r), (r, hi), (l, hi), (l, r), (lo, r), (lo, l), (l, l)]))
         }
-        "mathMinus" => one(poly(&[(0.0, 0.375), (1.0, 0.375), (1.0, 0.625), (0.0, 0.625)])),
+        "mathMinus" => one(poly(&[(0.13255, 0.3824), (0.86745, 0.3824), (0.86745, 0.6176), (0.13255, 0.6176)])),
         "mathMultiply" => {
             let p = preset_subpaths("plus", &[0.18])?.into_iter().next()?;
             one(map(&p, |(x, y)| {
@@ -307,15 +318,18 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
                 (0.5 + (dx - dy) * c * 1.04, 0.5 + (dx + dy) * c * 1.04)
             }))
         }
-        "mathDivide" => {
-            Some(vec![ellipse(0.5, 0.18, 0.13, 0.13), poly(&[(0.0, 0.42), (1.0, 0.42), (1.0, 0.58), (0.0, 0.58)]), ellipse(0.5, 0.82, 0.13, 0.13)])
-        }
-        "mathEqual" => {
-            Some(vec![poly(&[(0.0, 0.28), (1.0, 0.28), (1.0, 0.44), (0.0, 0.44)]), poly(&[(0.0, 0.56), (1.0, 0.56), (1.0, 0.72), (0.0, 0.72)])])
-        }
+        "mathDivide" => Some(vec![
+            ellipse(0.5, 0.17647, 0.05882, 0.05882),
+            poly(&[(0.13255, 0.41176), (0.86745, 0.41176), (0.86745, 0.58824), (0.13255, 0.58824)]),
+            ellipse(0.5, 0.82353, 0.05882, 0.05882),
+        ]),
+        "mathEqual" => Some(vec![
+            poly(&[(0.13255, 0.20588), (0.86745, 0.20588), (0.86745, 0.44118), (0.13255, 0.44118)]),
+            poly(&[(0.13255, 0.55882), (0.86745, 0.55882), (0.86745, 0.79412), (0.13255, 0.79412)]),
+        ]),
         "mathNotEqual" => {
             let mut v = preset_subpaths("mathEqual", &[])?;
-            v.push(poly(&[(0.62, 0.0), (0.82, 0.0), (0.38, 1.0), (0.18, 1.0)]));
+            v.push(poly(&[(0.59735, 0.04022), (0.73735, 0.04022), (0.40265, 0.95978), (0.26265, 0.95978)]));
             Some(v)
         }
         "moon" => {
@@ -323,16 +337,19 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             one(join(outer, arc(0.72, 0.5, 0.42, 0.5, 1.5 * std::f32::consts::PI, 0.5 * std::f32::consts::PI, 32)))
         }
         "sun" => {
-            let mut v = vec![ellipse(0.5, 0.5, 0.3, 0.3)];
+            let mut p = Vec::new();
             for i in 0..8 {
                 let a0 = i as f32 * std::f32::consts::FRAC_PI_4;
-                let tip = (0.5 + 0.5 * a0.cos(), 0.5 + 0.5 * a0.sin());
-                let b = |d: f32| (0.5 + 0.3 * (a0 + d).cos(), 0.5 + 0.3 * (a0 + d).sin());
-                v.push(poly(&[b(-0.32), tip, b(0.32)]));
+                p.push((0.5 + 0.5 * a0.cos(), 0.5 + 0.5 * a0.sin()));
+                let a1 = a0 + std::f32::consts::FRAC_PI_8;
+                p.push((0.5 + 0.30 * a1.cos(), 0.5 + 0.30 * a1.sin()));
             }
-            Some(v)
+            let ring = ellipse(0.5, 0.5, 0.25, 0.25);
+            let mut sliver = ring.clone();
+            sliver.extend(ring.iter().rev().map(|&(x, y)| (0.5 + (x - 0.5) * 0.995, 0.5 + (y - 0.5) * 0.995)));
+            Some(vec![p, sliver])
         }
-        "cloud" | "cloudCallout" => {
+        "cloud" => {
             let bumps = [(0.30, 0.62, 0.24), (0.48, 0.40, 0.27), (0.68, 0.48, 0.24), (0.76, 0.68, 0.20), (0.55, 0.74, 0.24), (0.34, 0.76, 0.20)];
             let mut p = Vec::new();
             for (i, &(cx, cy, r)) in bumps.iter().enumerate() {
@@ -351,19 +368,32 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
         }
         "lightningBolt" => one(poly(&[(0.55, 0.0), (0.15, 0.55), (0.42, 0.55), (0.30, 1.0), (0.85, 0.42), (0.55, 0.42), (0.78, 0.0)])),
         "foldedCorner" => {
-            let f = a(0, 0.25).clamp(0.02, 0.9);
-            Some(vec![poly(&[(0.0, 0.0), (1.0 - f, 0.0), (1.0, f), (1.0, 1.0), (0.0, 1.0)]), poly(&[(1.0 - f, 0.0), (1.0 - f, f), (1.0, f)])])
+            // The fold cuts the bottom-right corner (adj default 1/6).
+            let f = a(0, 0.16667).clamp(0.02, 0.9);
+            Some(vec![
+                poly(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0 - f), (1.0 - f, 1.0), (0.0, 1.0)]),
+                hairline((1.0 - f, 1.0), (1.0 - f + f / 5.0, 1.0 - f + f / 5.0)),
+                hairline((1.0 - f + f / 5.0, 1.0 - f + f / 5.0), (1.0, 1.0 - f)),
+            ])
         }
         "bevel" => {
             let t = a(0, 0.125).clamp(0.01, 0.49);
-            Some(vec![poly(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]), poly(&[(t, t), (1.0 - t, t), (1.0 - t, 1.0 - t), (t, 1.0 - t)])])
+            let mut v = vec![poly(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])];
+            for (p, q) in [((t, t), (1.0 - t, t)), ((1.0 - t, t), (1.0 - t, 1.0 - t)), ((1.0 - t, 1.0 - t), (t, 1.0 - t)), ((t, 1.0 - t), (t, t))] {
+                v.push(hairline(p, q));
+            }
+            for (p, q) in [((0.0, 0.0), (t, t)), ((1.0, 0.0), (1.0 - t, t)), ((1.0, 1.0), (1.0 - t, 1.0 - t)), ((0.0, 1.0), (t, 1.0 - t))] {
+                v.push(hairline(p, q));
+            }
+            Some(v)
         }
         "cube" => {
             let d = a(0, 0.25).clamp(0.02, 0.8);
             Some(vec![
-                poly(&[(0.0, d), (1.0 - d, d), (1.0 - d, 1.0), (0.0, 1.0)]),
-                poly(&[(0.0, d), (d, 0.0), (1.0, 0.0), (1.0 - d, d)]),
-                poly(&[(1.0 - d, d), (1.0, 0.0), (1.0, 1.0 - d), (1.0 - d, 1.0)]),
+                poly(&[(0.0, d), (d, 0.0), (1.0, 0.0), (1.0, 1.0 - d), (1.0 - d, 1.0), (0.0, 1.0)]),
+                hairline((0.0, d), (1.0 - d, d)),
+                hairline((1.0 - d, d), (1.0, 0.0)),
+                hairline((1.0 - d, d), (1.0 - d, 1.0)),
             ])
         }
         "can" | "flowChartMagneticDrum" => {
@@ -371,7 +401,10 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             let mut p = arc(0.5, ry, 0.5, ry, std::f32::consts::PI, std::f32::consts::TAU, 24);
             p.push((1.0, 1.0 - ry));
             p = join(p, arc(0.5, 1.0 - ry, 0.5, ry, 0.0, std::f32::consts::PI, 24));
-            Some(vec![p, ellipse(0.5, ry, 0.5, ry)])
+            let top = arc(0.5, ry, 0.5, ry, 0.0, std::f32::consts::PI, 24);
+            let mut sliver = top.clone();
+            sliver.extend(top.iter().rev().map(|&(x, y)| (x, y + 0.0012)));
+            Some(vec![p, sliver])
         }
         "arc" => {
             let t = 0.25;
@@ -401,7 +434,7 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             one(join(p, quad((0.08, 0.45), (0.15, 0.15), (0.5, 0.0), 12)))
         }
         "plaque" => {
-            let r = a(0, 0.25).clamp(0.02, 0.49);
+            let r = a(0, 0.16667).clamp(0.02, 0.49);
             let mut p = Vec::new();
             for (cx, cy, a0) in [
                 (r, r, std::f32::consts::PI),
@@ -419,9 +452,11 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             let n = if name == "gear6" { 6 } else { 9 };
             let mut p = Vec::new();
             for i in 0..n {
-                let a0 = i as f32 * std::f32::consts::TAU / n as f32;
+                // Teeth are centred at -90deg + i*step, where the
+                // connection sites sit on the tooth tips.
                 let w = std::f32::consts::TAU / n as f32;
-                for (da, r) in [(0.0, 0.38), (0.18 * w, 0.38), (0.30 * w, 0.5), (0.62 * w, 0.5), (0.74 * w, 0.38)] {
+                let a0 = -std::f32::consts::FRAC_PI_2 - 0.46 * w + i as f32 * w;
+                for (da, r) in [(0.0, 0.35), (0.18 * w, 0.35), (0.30 * w, 0.5), (0.62 * w, 0.5), (0.74 * w, 0.35)] {
                     p.push((0.5 + r * (a0 + da).cos(), 0.5 + r * (a0 + da).sin()));
                 }
             }
@@ -661,53 +696,100 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             one(p)
         }
         // ---- Stars and banners ----
-        "star4" => one(star(4, 0.32, 0.0)),
-        "star5" => one(star(5, 0.42, 0.0)),
-        "star6" => one(star(6, 0.58, 0.0)),
-        "star7" => one(star(7, 0.55, 0.0)),
-        "star8" => one(star(8, 0.55, 0.0)),
-        "star12" => one(star(12, 0.65, 0.0)),
-        "star16" => one(star(16, 0.7, 0.0)),
+        "star4" => one(star(4, 0.25, 0.0)),
+        "star5" => one(star(5, 0.382, 0.0)),
+        "star6" => one(star(6, 0.577, 0.0)),
+        "star7" => one(star(7, 0.52, 0.0)),
+        "star8" => one(star(8, 0.75, 0.0)),
+        "star12" => one(star(12, 0.75, 0.0)),
+        "star16" => one(star(16, 0.75, 0.0)),
         "star24" => one(star(24, 0.75, 0.0)),
-        "star32" => one(star(32, 0.8, 0.0)),
+        "star32" => one(star(32, 0.75, 0.0)),
         "irregularSeal1" => one(star(12, 0.62, 0.35)),
         "irregularSeal2" => one(star(14, 0.58, 0.45)),
         "ribbon" | "ribbon2" => {
+            // ECMA-376 outline: centre band over two tails, with the fold
+            // lines where the band wraps (adj1 band height, adj2 width).
+            let a1 = a(0, 0.16667).clamp(0.0, 0.33333);
+            let a2 = a(1, 0.5).clamp(0.25, 0.75);
+            let (x2, x9) = (0.5 - a2 / 2.0, 0.5 + a2 / 2.0);
+            let (y2, y4) = (a1, 1.0 - a1);
+            let y3 = y4 / 2.0;
             let p = poly(&[
-                (0.0, 0.25),
-                (0.18, 0.25),
-                (0.18, 0.0),
-                (0.82, 0.0),
-                (0.82, 0.25),
-                (1.0, 0.25),
-                (0.9, 0.55),
-                (1.0, 0.85),
-                (0.82, 0.85),
-                (0.82, 0.62),
-                (0.18, 0.62),
-                (0.18, 0.85),
-                (0.0, 0.85),
-                (0.1, 0.55),
+                (0.0, 0.0),
+                (x2 + 0.094, 0.0),
+                (x2 + 0.125, a1 / 4.0),
+                (x2 + 0.031, a1 / 2.0),
+                (x9 - 0.031, a1 / 2.0),
+                (x9 - 0.125, a1 / 4.0),
+                (x9 - 0.094, 0.0),
+                (1.0, 0.0),
+                (0.875, y3),
+                (1.0, y4),
+                (x9, y4),
+                (x9, 1.0 - a1 / 4.0),
+                (x9 - 0.031, 1.0),
+                (x2 + 0.031, 1.0),
+                (x2, 1.0 - a1 / 4.0),
+                (x2, y4),
+                (0.0, y4),
+                (0.125, y3),
             ]);
-            one(if name == "ribbon2" { flip_y(&p) } else { p })
+            let mut v = vec![p];
+            // Fold lines: band edges and the wrap notches.
+            v.push(hairline((x2, y4), (x2, a1 * 0.75)));
+            v.push(hairline((x9, a1 * 0.75), (x9, y4)));
+            v.push(hairline((x2 + 0.125, a1 / 4.0), (x2 + 0.125, y2)));
+            v.push(hairline((x9 - 0.125, y2), (x9 - 0.125, a1 / 4.0)));
+            if name == "ribbon2" {
+                v = v.iter().map(flip_y).collect();
+            }
+            Some(v)
         }
         "ellipseRibbon" | "ellipseRibbon2" => {
-            let mut p = cubic((0.18, 0.15), (0.4, 0.0), (0.6, 0.0), (0.82, 0.15), 16);
-            p.extend(poly(&[(1.0, 0.3), (0.9, 0.6), (1.0, 0.9), (0.82, 0.9), (0.82, 0.55)]));
-            p = join(p, cubic((0.82, 0.55), (0.6, 0.42), (0.4, 0.42), (0.18, 0.55), 16));
-            p.extend(poly(&[(0.18, 0.9), (0.0, 0.9), (0.1, 0.6), (0.0, 0.3), (0.18, 0.15)]));
-            one(if name == "ellipseRibbon2" { flip_y(&p) } else { p })
+            let mut p = cubic((0.0, 0.0), (0.188, 0.094), (0.375, 0.117), (0.375, 0.117), 12);
+            p.extend(poly(&[(0.25, 0.219)]));
+            p = join(p, quad((0.25, 0.219), (0.5, 0.281), (0.75, 0.219), 12));
+            p.extend(poly(&[(0.625, 0.117)]));
+            p = join(p, cubic((0.625, 0.117), (0.812, 0.094), (1.0, 0.0), (1.0, 0.0), 12));
+            p.extend(poly(&[(0.875, 0.43), (1.0, 0.75)]));
+            p = join(p, quad((1.0, 0.75), (0.875, 0.812), (0.75, 0.844), 10));
+            p.push((0.75, 0.969));
+            p = join(p, quad((0.75, 0.969), (0.5, 1.031), (0.25, 0.969), 12));
+            p.push((0.25, 0.844));
+            p = join(p, quad((0.25, 0.844), (0.125, 0.812), (0.0, 0.75), 10));
+            p.push((0.125, 0.43));
+            let mut v = vec![p];
+            v.push(hairline((0.25, 0.844), (0.25, 0.219)));
+            v.push(hairline((0.75, 0.219), (0.75, 0.844)));
+            v.push(hairline((0.375, 0.117), (0.375, 0.242)));
+            v.push(hairline((0.625, 0.242), (0.625, 0.117)));
+            if name == "ellipseRibbon2" {
+                v = v.iter().map(flip_y).collect();
+            }
+            Some(v)
         }
         "verticalScroll" | "horizontalScroll" => {
-            let mut p = poly(&[(0.15, 0.0), (0.85, 0.0)]);
-            p = join(p, arc(0.85, 0.12, 0.15, 0.12, -std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2, 14));
-            p.push((0.85, 0.88));
-            p = join(p, arc(0.7, 0.88, 0.15, 0.12, 0.0, std::f32::consts::PI, 14));
-            p.push((0.15, 1.0));
-            p = join(p, arc(0.15, 0.88, 0.15, 0.12, std::f32::consts::FRAC_PI_2, 1.5 * std::f32::consts::PI, 14));
-            p.push((0.15, 0.12));
-            p = join(p, arc(0.3, 0.12, 0.15, 0.12, std::f32::consts::PI, std::f32::consts::TAU, 14));
-            one(if name == "horizontalScroll" { transpose(&p) } else { p })
+            let mut p = poly(&[(0.125, 0.875), (0.125, 0.062)]);
+            p = join(p, arc(0.1875, 0.0625, 0.0625, 0.0625, std::f32::consts::PI, 1.5 * std::f32::consts::PI, 10));
+            p.push((0.9375, 0.0));
+            p = join(p, arc(0.9375, 0.0625, 0.0625, 0.0625, -std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2, 12));
+            p.push((0.875, 0.9375));
+            p = join(p, arc(0.8125, 0.9375, 0.0625, 0.0625, 0.0, std::f32::consts::FRAC_PI_2, 10));
+            p.push((0.0625, 1.0));
+            p = join(p, arc(0.0625, 0.9375, 0.0625, 0.0625, std::f32::consts::FRAC_PI_2, std::f32::consts::PI, 10));
+            let mut v = vec![p];
+            // Roll lines at the top and bottom.
+            v.push(hairline((0.1875, 0.125), (0.875, 0.125)));
+            v.push(hairline((0.125, 0.875), (0.8125, 0.875)));
+            let roll = arc(0.1875, 0.0625, 0.0625, 0.0625, -std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2, 12);
+            let mut sliver = roll.clone();
+            sliver.extend(roll.iter().rev().map(|&(x, y)| (x - 0.0012, y)));
+            v.push(sliver);
+            if name == "horizontalScroll" {
+                v = v.iter().map(transpose).collect();
+            }
+            Some(v)
         }
         "wave" | "doubleWave" => {
             let n = if name == "wave" { 1.0 } else { 2.0 };
@@ -722,16 +804,60 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             one(p)
         }
         // ---- Callouts ----
+        "wedgeRectCallout"
+        | "wedgeRoundRectCallout"
+        | "wedgeEllipseCallout"
+        | "cloudCallout"
+        | "borderCallout1"
+        | "borderCallout2"
+        | "borderCallout3"
+        | "accentCallout1"
+        | "accentCallout2"
+        | "accentCallout3"
+        | "accentBorderCallout1"
+        | "accentBorderCallout2"
+        | "accentBorderCallout3" => callout_subpaths(name, adj),
+        _ => None,
+    }
+}
+
+/// Callout geometry (see the callout arm in [`preset_subpaths`]).
+fn callout_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
+    let a = |i: usize, d: f32| adj.get(i).map_or(d, |v| (*v as f32).clamp(-2.0, 2.0));
+    match name {
+        // ---- Callouts ----
+        // ECMA-376 form: the body fills the box and the tip/leader points
+        // are centre-relative adjustments, usually outside the box
+        // (default tip at (-0.20833, +0.625) from the centre).
         "wedgeRectCallout" | "wedgeRoundRectCallout" | "wedgeEllipseCallout" => {
-            // Box in the top-left, wedge tip toward the lower right (adj1/adj2 move it).
-            let (tx, ty) = (a(0, 0.75).clamp(0.0, 1.5), a(1, 1.0).clamp(0.0, 1.5));
-            let tip = (tx.min(1.0), ty.min(1.0));
-            let body = match name {
-                "wedgeRoundRectCallout" => round_rect(0.0, 0.0, 0.85, 0.72, 0.12),
-                "wedgeEllipseCallout" => ellipse(0.42, 0.36, 0.42, 0.36),
-                _ => poly(&[(0.0, 0.0), (0.85, 0.0), (0.85, 0.72), (0.0, 0.72)]),
+            let tip = (0.5 + a(0, -0.20833), 0.5 + a(1, 0.625));
+            // Wedge base on the body edge facing the tip.
+            let (dx, dy) = (tip.0 - 0.5, tip.1 - 0.5);
+            let base = if dy.abs() >= dx.abs() {
+                let y = if dy >= 0.0 { 1.0 } else { 0.0 };
+                let cx = tip.0.clamp(0.17, 0.83);
+                ((cx - 0.125, y), (cx + 0.125, y))
+            } else {
+                let x = if dx >= 0.0 { 1.0 } else { 0.0 };
+                let cy = tip.1.clamp(0.17, 0.83);
+                ((x, cy - 0.125), (x, cy + 0.125))
             };
-            Some(vec![body, poly(&[(0.45, 0.68), (0.62, 0.68), tip])])
+            let body = match name {
+                "wedgeRoundRectCallout" => round_rect(0.0, 0.0, 1.0, 1.0, a(2, 0.16667)),
+                "wedgeEllipseCallout" => ellipse(0.5, 0.5, 0.5, 0.5),
+                _ => poly(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]),
+            };
+            Some(vec![body, poly(&[base.0, base.1, tip])])
+        }
+        "cloudCallout" => {
+            let tip = (0.5 + a(0, -0.20833), 0.5 + a(1, 0.625));
+            let mut v = preset_subpaths("cloud", &[])?;
+            // Three shrinking bubbles from the cloud toward the tip.
+            for (t, r) in [(0.45, 0.083), (0.72, 0.056), (0.92, 0.028)] {
+                let c = (0.5 + (tip.0 - 0.5) * t, 0.5 + (tip.1 - 0.5) * t);
+                v.push(ellipse(c.0, c.1, r, r));
+            }
+            Some(v)
         }
         "borderCallout1"
         | "borderCallout2"
@@ -742,12 +868,21 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
         | "accentBorderCallout1"
         | "accentBorderCallout2"
         | "accentBorderCallout3" => {
-            let mut v = vec![poly(&[(0.0, 0.0), (0.8, 0.0), (0.8, 0.7), (0.0, 0.7)])];
+            // Leader points are (y, x) adjustment pairs from the centre;
+            // defaults per segment count.
+            let defaults: &[(f32, f32)] = match name {
+                n if n.ends_with('1') => &[(0.1875, -0.08333), (1.125, -0.38333)],
+                n if n.ends_with('2') => &[(0.1875, -0.08333), (0.1875, -0.16667), (1.125, -0.46667)],
+                _ => &[(0.1875, -0.08333), (0.1875, -0.16667), (1.0, -0.16667), (1.12963, -0.08333)],
+            };
+            let pts: Vec<Pt> = defaults.iter().enumerate().map(|(i, &(dy, dx))| (0.5 + a(2 * i + 1, dx), a(2 * i, dy))).collect();
+            let mut v = vec![poly(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])];
             if name.starts_with("accent") {
-                v.push(poly(&[(0.0, 0.0), (0.04, 0.0), (0.04, 0.7), (0.0, 0.7)]));
+                v.push(hairline((0.0, 0.0), (0.0, 1.0)));
             }
-            // Leader line as a thin triangle to the lower right.
-            v.push(poly(&[(0.8, 0.5), (0.8, 0.53), (1.0, 0.92)]));
+            for w in pts.windows(2) {
+                v.push(hairline(w[0], w[1]));
+            }
             Some(v)
         }
         _ => None,
@@ -774,7 +909,8 @@ pub fn preset_text_insets(name: &str) -> (f32, f32, f32, f32) {
         "flowChartTerminator" => (0.18, 0.08, 0.18, 0.08),
         "flowChartDisplay" | "flowChartDelay" | "flowChartOnlineStorage" => (0.12, 0.1, 0.2, 0.1),
         "flowChartOffpageConnector" => (0.08, 0.05, 0.08, 0.3),
-        "wedgeRectCallout" | "wedgeRoundRectCallout" | "wedgeEllipseCallout" => (0.05, 0.05, 0.2, 0.32),
+        "wedgeRectCallout" | "wedgeRoundRectCallout" => (0.05, 0.05, 0.05, 0.05),
+        "wedgeEllipseCallout" | "cloudCallout" => (0.15, 0.15, 0.15, 0.15),
         "borderCallout1"
         | "borderCallout2"
         | "borderCallout3"
@@ -783,29 +919,31 @@ pub fn preset_text_insets(name: &str) -> (f32, f32, f32, f32) {
         | "accentCallout3"
         | "accentBorderCallout1"
         | "accentBorderCallout2"
-        | "accentBorderCallout3" => (0.05, 0.05, 0.25, 0.35),
+        | "accentBorderCallout3" => (0.08, 0.05, 0.05, 0.05),
         n if n.starts_with("star") || n.starts_with("irregularSeal") => (0.25, 0.25, 0.25, 0.25),
         _ => (0.04, 0.04, 0.04, 0.04),
     }
 }
 
 /// One connection site of a preset shape: position in the unit box and the
-/// outward direction a connector leaves by (zero for a centre site, where
-/// routing treats the end as free-facing). The list order is the DrawingML
-/// connection-site index (`idx` in `a:stCxn`/`a:endCxn`): the cardinal
-/// sites come first in top, left, bottom, right order where a preset has
-/// them, then the preset's extra sites. Counts and positions follow the
-/// Excel preset definitions as surveyed on the real application
-/// (2026-12-30/31): flowchart shapes are the four side midpoints except
-/// the circle-like connector/summing-junction/or (eight, on the circle),
-/// collate (top, bottom and the centre crossing), data (six, the slanted
-/// parallelogram set), magnetic disk/drum (five, including the cylinder
-/// face); rectangles are the four side midpoints; circle-like shapes have
-/// eight; polygons sit on their vertices (hexagon also the top/bottom edge
-/// midpoints); the funnel has none; gears have one per tooth, offset from
-/// the teeth; wedge/cloud callouts add the tip as a fifth site, the oval
-/// callout has the eight oval sites plus the tip, and line callouts are
-/// the four side midpoints of the text box.
+/// outward direction a connector leaves by. The list order is the
+/// DrawingML connection-site index (`idx` in `a:stCxn`/`a:endCxn`).
+///
+/// Counts, order, positions and directions follow the ECMA-376 preset
+/// shape definitions (`presetShapeDefinitions.xml`, `cxnLst` with its
+/// `ang`), evaluated at the default adjustments in a square box: e.g.
+/// the hexagon has its six vertices only (right vertex first), the
+/// ellipse runs top, upper-left, left, lower-left, bottom, lower-right,
+/// right, upper-right, gears sit on their tooth tips, the oval callout
+/// has eight sites with no left midpoint, and the funnel has none.
+/// Two exceptions: the gear definitions' left-side guide formulas
+/// evaluate to x~0 (an apparent typo in the standard), so those sites
+/// are mirrored from the right side; and `upArrow`, which the standard
+/// file omits, takes the four side midpoints. Sites whose position an
+/// adjustment or the box aspect moves (callout tips, hexagon/octagon
+/// insets, left-right/up-down arrow heads) are adjusted after the table
+/// lookup; the rest keep their default-adjustment position, which is
+/// the stated approximation for non-default adjustments.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ConnectionSite {
     pub pos: Pt,
@@ -815,275 +953,511 @@ pub struct ConnectionSite {
 fn site(pos: Pt, dir: Pt) -> ConnectionSite {
     ConnectionSite { pos, dir }
 }
-/// Site whose outward direction points away from the box centre.
-fn radial(pos: Pt) -> ConnectionSite {
-    let d = (pos.0 - 0.5, pos.1 - 0.5);
-    let l = (d.0 * d.0 + d.1 * d.1).sqrt();
-    site(pos, if l < 1e-6 { (0.0, 0.0) } else { (d.0 / l, d.1 / l) })
-}
-/// The four side midpoints, top, left, bottom, right.
+/// The four side midpoints, top, left, bottom, right (fallback for
+/// presets outside the catalog, so imported shapes stay glueable).
 fn cardinal4() -> Vec<ConnectionSite> {
     vec![site((0.5, 0.0), (0.0, -1.0)), site((0.0, 0.5), (-1.0, 0.0)), site((0.5, 1.0), (0.0, 1.0)), site((1.0, 0.5), (1.0, 0.0))]
 }
-/// Eight sites on an ellipse: cardinals, then the four diagonals
-/// (top-left, top-right, bottom-right, bottom-left).
-fn ellipse8(cx: f32, cy: f32, rx: f32, ry: f32) -> Vec<ConnectionSite> {
-    let d = std::f32::consts::FRAC_1_SQRT_2;
-    let at = |ux: f32, uy: f32| site((cx + rx * ux, cy + ry * uy), (ux, uy));
-    vec![at(0.0, -1.0), at(-1.0, 0.0), at(0.0, 1.0), at(1.0, 0.0), at(-d, -d), at(d, -d), at(d, d), at(-d, d)]
-}
-/// `n` sites evenly around the centre starting at the top, clockwise,
-/// turned by `turn` radians (gears sit between their teeth).
-fn around(n: usize, radius: f32, turn: f32) -> Vec<ConnectionSite> {
-    (0..n)
-        .map(|i| {
-            let a = -std::f32::consts::FRAC_PI_2 + turn + i as f32 * std::f32::consts::TAU / n as f32;
-            site((0.5 + radius * a.cos(), 0.5 + radius * a.sin()), (a.cos(), a.sin()))
-        })
-        .collect()
-}
+
+/// ECMA-376 connection sites per catalog preset: (x, y, direction
+/// angle in degrees, 0 = right, 90 = down) in
+/// `idx` order at default adjustments in a square box.
+type SpecSites = &'static [(&'static str, &'static [(f32, f32, f32)])];
+const SPEC_SITES: SpecSites = &[
+    ("rect", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("roundRect", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    (
+        "ellipse",
+        &[
+            (0.5, 0.0, 270.0),
+            (0.14645, 0.14645, 270.0),
+            (0.0, 0.5, 180.0),
+            (0.14645, 0.85355, 90.0),
+            (0.5, 1.0, 90.0),
+            (0.85355, 0.85355, 90.0),
+            (1.0, 0.5, 0.0),
+            (0.85355, 0.14645, 270.0),
+        ],
+    ),
+    ("triangle", &[(0.5, 0.0, 270.0), (0.25, 0.5, 180.0), (0.0, 1.0, 90.0), (0.5, 1.0, 90.0), (1.0, 1.0, 90.0), (0.75, 0.5, 0.0)]),
+    ("rtTriangle", &[(0.0, 0.0, 270.0), (0.0, 0.5, 180.0), (0.0, 1.0, 90.0), (0.5, 1.0, 90.0), (1.0, 1.0, 90.0), (0.5, 0.5, 0.0)]),
+    ("diamond", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("pentagon", &[(0.5, 0.0, 270.0), (0.0, 0.38197, 180.0), (0.19098, 1.0, 90.0), (0.5, 1.0, 90.0), (0.80902, 1.0, 90.0), (1.0, 0.38197, 0.0)]),
+    ("homePlate", &[(0.25, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("hexagon", &[(1.0, 0.5, 0.0), (0.75, 1.0, 90.0), (0.25, 1.0, 90.0), (0.0, 0.5, 180.0), (0.25, 0.0, 270.0), (0.75, 0.0, 270.0)]),
+    (
+        "octagon",
+        &[
+            (1.0, 0.29289, 0.0),
+            (1.0, std::f32::consts::FRAC_1_SQRT_2, 0.0),
+            (std::f32::consts::FRAC_1_SQRT_2, 1.0, 90.0),
+            (0.29289, 1.0, 90.0),
+            (0.0, std::f32::consts::FRAC_1_SQRT_2, 180.0),
+            (0.0, 0.29289, 180.0),
+            (0.29289, 0.0, 270.0),
+            (std::f32::consts::FRAC_1_SQRT_2, 0.0, 270.0),
+        ],
+    ),
+    ("parallelogram", &[(0.5, 0.0, 270.0), (0.625, 0.0, 270.0), (0.875, 0.5, 0.0), (0.375, 1.0, 90.0), (0.5, 1.0, 90.0), (0.125, 0.5, 180.0)]),
+    ("trapezoid", &[(0.5, 0.0, 270.0), (0.125, 0.5, 180.0), (0.5, 1.0, 90.0), (0.875, 0.5, 0.0)]),
+    (
+        "donut",
+        &[
+            (0.5, 0.0, 270.0),
+            (0.14645, 0.14645, 270.0),
+            (0.0, 0.5, 180.0),
+            (0.14645, 0.85355, 90.0),
+            (0.5, 1.0, 90.0),
+            (0.85355, 0.85355, 90.0),
+            (1.0, 0.5, 0.0),
+            (0.85355, 0.14645, 270.0),
+        ],
+    ),
+    ("blockArc", &[(0.125, 0.5, 90.0), (0.875, 0.5, 90.0), (0.5, 0.5, 90.0)]),
+    ("chord", &[(0.85355, 0.85355, 45.0), (0.5, 0.0, 270.0), (0.67678, 0.42678, 337.5)]),
+    (
+        "teardrop",
+        &[
+            (1.0, 0.5, 0.0),
+            (0.85355, 0.85355, 90.0),
+            (0.5, 1.0, 90.0),
+            (0.14645, 0.85355, 90.0),
+            (0.0, 0.5, 180.0),
+            (0.14645, 0.14645, 270.0),
+            (0.5, 0.0, 270.0),
+            (1.0, 0.0, 270.0),
+        ],
+    ),
+    ("frame", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("halfFrame", &[(0.83334, 0.16667, 0.0), (0.16667, 0.83334, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0)]),
+    ("corner", &[(1.0, 0.75, 0.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.25, 0.0, 270.0)]),
+    ("diagStripe", &[(0.5, 0.5, 0.0), (0.0, 0.75, 180.0), (0.25, 0.25, 180.0), (0.75, 0.0, 270.0)]),
+    ("plus", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("moon", &[(1.0, 0.0, 270.0), (0.0, 0.5, 180.0), (1.0, 1.0, 90.0), (0.5, 0.5, 0.0)]),
+    ("sun", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("cloud", &[(0.99917, 0.5, 0.0), (0.5, 0.99894, 90.0), (0.0031, 0.5, 180.0), (0.5, 0.05718, 270.0)]),
+    ("heart", &[(0.5, 0.25, 270.0), (0.5, 1.0, 90.0)]),
+    (
+        "lightningBolt",
+        &[
+            (0.39222, 0.0, 270.0),
+            (0.0, 0.18009, 270.0),
+            (0.2325, 0.44931, 180.0),
+            (0.46352, 0.69051, 180.0),
+            (1.0, 1.0, 90.0),
+            (0.76745, 0.55588, 0.0),
+            (0.59537, 0.28148, 0.0),
+        ],
+    ),
+    ("foldedCorner", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    (
+        "bevel",
+        &[
+            (1.0, 0.5, 0.0),
+            (0.875, 0.5, 0.0),
+            (0.5, 1.0, 90.0),
+            (0.5, 0.875, 90.0),
+            (0.0, 0.5, 180.0),
+            (0.125, 0.5, 180.0),
+            (0.5, 0.0, 270.0),
+            (0.5, 0.125, 270.0),
+        ],
+    ),
+    ("cube", &[(0.625, 0.0, 270.0), (0.375, 0.25, 270.0), (0.0, 0.625, 180.0), (0.375, 1.0, 90.0), (0.75, 0.625, 0.0), (1.0, 0.375, 0.0)]),
+    ("can", &[(0.5, 0.25, 270.0), (0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("arc", &[(0.5, 0.0, 180.0), (0.5, 0.5, 135.0), (1.0, 0.5, 90.0)]),
+    ("pie", &[(1.0, 0.5, 0.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0)]),
+    ("plaque", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("funnel", &[]),
+    (
+        "gear6",
+        &[
+            (0.92292, 0.25582, 330.0),
+            (0.92292, 0.74418, 30.0),
+            (0.5, 0.98835, 90.0),
+            (0.07708, 0.74418, 150.0),
+            (0.07708, 0.25582, 210.0),
+            (0.5, 0.01165, 270.0),
+        ],
+    ),
+    (
+        "gear9",
+        &[
+            (0.81866, 0.12024, 310.0),
+            (0.98821, 0.41391, 350.0),
+            (0.92933, 0.74787, 30.0),
+            (0.66955, 0.96585, 70.0),
+            (0.33045, 0.96585, 110.0),
+            (0.07067, 0.74787, 150.0),
+            (0.01179, 0.41391, 190.0),
+            (0.18134, 0.12024, 230.0),
+            (0.5, 0.00426, 270.0),
+        ],
+    ),
+    ("mathPlus", &[(0.86745, 0.5, 0.0), (0.5, 0.86745, 90.0), (0.13255, 0.5, 180.0), (0.5, 0.13255, 270.0)]),
+    ("mathMinus", &[(0.86745, 0.5, 0.0), (0.5, 0.6176, 90.0), (0.13255, 0.5, 180.0), (0.5, 0.3824, 270.0)]),
+    ("mathMultiply", &[(0.24018, 0.24017, 180.0), (0.75982, 0.24017, 270.0), (0.75982, 0.75982, 0.0), (0.24018, 0.75982, 90.0)]),
+    ("mathDivide", &[(0.86745, 0.5, 0.0), (0.5, 0.8821, 90.0), (0.13255, 0.5, 180.0), (0.5, 0.1179, 270.0)]),
+    (
+        "mathEqual",
+        &[
+            (0.86745, 0.3236, 0.0),
+            (0.86745, 0.6764, 0.0),
+            (0.5, 0.794, 90.0),
+            (0.13255, 0.3236, 180.0),
+            (0.13255, 0.6764, 180.0),
+            (0.5, 0.206, 270.0),
+        ],
+    ),
+    (
+        "mathNotEqual",
+        &[
+            (0.86745, 0.3236, 0.0),
+            (0.86745, 0.6764, 0.0),
+            (0.33265, 0.95978, 90.0),
+            (0.13255, 0.3236, 180.0),
+            (0.13255, 0.6764, 180.0),
+            (0.66735, 0.04022, 270.0),
+        ],
+    ),
+    ("round1Rect", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("round2SameRect", &[(1.0, 0.5, 0.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0)]),
+    ("round2DiagRect", &[(1.0, 0.5, 0.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0)]),
+    ("snip1Rect", &[(1.0, 0.5, 0.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0)]),
+    ("snip2SameRect", &[(1.0, 0.5, 0.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0)]),
+    ("snip2DiagRect", &[(1.0, 0.5, 0.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0)]),
+    ("snipRoundRect", &[(1.0, 0.5, 0.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0)]),
+    ("flowChartProcess", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("flowChartAlternateProcess", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("flowChartDecision", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("flowChartInputOutput", &[(0.6, 0.0, 270.0), (0.5, 0.0, 270.0), (0.1, 0.5, 180.0), (0.4, 1.0, 90.0), (0.5, 1.0, 90.0), (0.9, 0.5, 0.0)]),
+    ("flowChartPredefinedProcess", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("flowChartInternalStorage", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("flowChartDocument", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 0.93389, 90.0), (1.0, 0.5, 0.0)]),
+    ("flowChartMultidocument", &[(0.5688, 0.0, 270.0), (0.0, 0.5, 180.0), (0.43046, 0.96213, 90.0), (1.0, 0.5, 0.0)]),
+    ("flowChartTerminator", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("flowChartPreparation", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("flowChartManualInput", &[(0.5, 0.1, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("flowChartManualOperation", &[(0.5, 0.0, 270.0), (0.1, 0.5, 180.0), (0.5, 1.0, 90.0), (0.9, 0.5, 0.0)]),
+    (
+        "flowChartConnector",
+        &[
+            (0.5, 0.0, 270.0),
+            (0.14645, 0.14645, 270.0),
+            (0.0, 0.5, 180.0),
+            (0.14645, 0.85355, 90.0),
+            (0.5, 1.0, 90.0),
+            (0.85355, 0.85355, 90.0),
+            (1.0, 0.5, 0.0),
+            (0.85355, 0.14645, 270.0),
+        ],
+    ),
+    ("flowChartOffpageConnector", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("flowChartCard", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("flowChartPunchedTape", &[(0.5, 0.1, 270.0), (0.0, 0.5, 180.0), (0.5, 0.9, 90.0), (1.0, 0.5, 0.0)]),
+    (
+        "flowChartSummingJunction",
+        &[
+            (0.5, 0.0, 270.0),
+            (0.14645, 0.14645, 270.0),
+            (0.0, 0.5, 180.0),
+            (0.14645, 0.85355, 90.0),
+            (0.5, 1.0, 90.0),
+            (0.85355, 0.85355, 90.0),
+            (1.0, 0.5, 0.0),
+            (0.85355, 0.14645, 270.0),
+        ],
+    ),
+    (
+        "flowChartOr",
+        &[
+            (0.5, 0.0, 270.0),
+            (0.14645, 0.14645, 270.0),
+            (0.0, 0.5, 180.0),
+            (0.14645, 0.85355, 90.0),
+            (0.5, 1.0, 90.0),
+            (0.85355, 0.85355, 90.0),
+            (1.0, 0.5, 0.0),
+            (0.85355, 0.14645, 270.0),
+        ],
+    ),
+    ("flowChartCollate", &[(0.5, 0.0, 270.0), (0.5, 0.5, 270.0), (0.5, 1.0, 90.0)]),
+    ("flowChartSort", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("flowChartExtract", &[(0.5, 0.0, 270.0), (0.25, 0.5, 180.0), (0.5, 1.0, 90.0), (0.75, 0.5, 0.0)]),
+    ("flowChartMerge", &[(0.5, 0.0, 270.0), (0.25, 0.5, 180.0), (0.5, 1.0, 90.0), (0.75, 0.5, 0.0)]),
+    ("flowChartOnlineStorage", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (0.83333, 0.5, 0.0)]),
+    ("flowChartDelay", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("flowChartMagneticTape", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("flowChartMagneticDisk", &[(0.5, 0.33333, 270.0), (0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("flowChartMagneticDrum", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (0.66667, 0.5, 0.0), (1.0, 0.5, 0.0)]),
+    ("flowChartDisplay", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("rightArrow", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("leftArrow", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("upArrow", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("downArrow", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("leftRightArrow", &[(1.0, 0.5, 0.0), (0.5, 1.0, 90.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0), (0.5, 0.0, 270.0)]),
+    (
+        "upDownArrow",
+        &[
+            (0.5, 0.0, 270.0),
+            (0.0, 0.5, 180.0),
+            (0.25, 0.5, 180.0),
+            (0.0, 0.5, 180.0),
+            (0.5, 1.0, 90.0),
+            (1.0, 0.5, 0.0),
+            (0.75, 0.5, 0.0),
+            (1.0, 0.5, 0.0),
+        ],
+    ),
+    ("quadArrow", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("bentArrow", &[(0.75, 0.0, 270.0), (0.75, 0.5, 90.0), (0.125, 1.0, 90.0), (1.0, 0.25, 0.0)]),
+    ("bentUpArrow", &[(0.75, 0.0, 270.0), (0.5, 0.25, 180.0), (0.0, 0.875, 180.0), (0.4375, 1.0, 90.0), (0.875, 0.625, 0.0), (1.0, 0.25, 0.0)]),
+    ("uturnArrow", &[(0.5, 0.5, 90.0), (0.75, 0.75, 90.0), (1.0, 0.5, 0.0), (0.4375, 0.0, 270.0), (0.125, 1.0, 90.0)]),
+    ("curvedRightArrow", &[(0.0, 0.4375, 180.0), (0.75, 0.99008, 90.0), (1.0, 0.75, 0.0), (0.75, 0.49008, 0.0), (1.0, 0.125, 0.0)]),
+    ("curvedLeftArrow", &[(0.0, 0.125, 180.0), (0.25, 0.49008, 180.0), (0.0, 0.75, 120.0), (0.25, 0.99008, 90.0), (1.0, 0.4375, 0.0)]),
+    ("curvedUpArrow", &[(0.75, 0.0, 270.0), (0.49008, 0.25, 270.0), (0.125, 0.0, 270.0), (0.4375, 1.0, 90.0), (0.99008, 0.25, 0.0)]),
+    ("curvedDownArrow", &[(0.4375, 0.0, 270.0), (0.125, 1.0, 90.0), (0.49008, 0.75, 90.0), (0.75, 1.0, 90.0), (0.99008, 0.75, 0.0)]),
+    ("stripedRightArrow", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("notchedRightArrow", &[(0.5, 0.0, 270.0), (0.25, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("chevron", &[(0.25, 0.0, 270.0), (0.5, 0.5, 180.0), (0.25, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("circularArrow", &[(0.125, 0.5, 90.0), (0.97949, 0.37767, 0.0), (0.875, 0.5, 90.0), (0.72949, 0.37767, 180.0)]),
+    ("swooshArrow", &[(0.0, 1.0, 90.0), (0.81925, 0.0, 270.0), (1.0, 0.2, 0.0), (0.87558, 0.5, 90.0)]),
+    (
+        "leftRightCircularArrow",
+        &[
+            (0.125, 0.5, 90.0),
+            (0.02051, 0.37767, 180.0),
+            (0.97949, 0.37767, 0.0),
+            (0.875, 0.5, 90.0),
+            (0.72949, 0.37767, 180.0),
+            (0.27051, 0.37767, 0.0),
+        ],
+    ),
+    ("star4", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("star5", &[(0.5, 0.0, 270.0), (0.0, 0.38197, 180.0), (0.19098, 1.0, 90.0), (0.80902, 1.0, 90.0), (1.0, 0.38197, 0.0)]),
+    ("star6", &[(1.0, 0.25, 0.0), (1.0, 0.75, 0.0), (0.5, 1.0, 90.0), (0.0, 0.75, 180.0), (0.0, 0.25, 180.0), (0.5, 0.0, 270.0)]),
+    (
+        "star7",
+        &[
+            (0.90097, 0.19806, 0.0),
+            (1.0, 0.64311, 0.0),
+            (0.72252, 1.0, 90.0),
+            (0.27748, 1.0, 90.0),
+            (-0.0, 0.64311, 180.0),
+            (0.09903, 0.19806, 180.0),
+            (0.5, 0.0, 270.0),
+        ],
+    ),
+    (
+        "star8",
+        &[
+            (1.0, 0.5, 0.0),
+            (0.85355, 0.85355, 90.0),
+            (0.5, 1.0, 90.0),
+            (0.14645, 0.85355, 90.0),
+            (0.0, 0.5, 180.0),
+            (0.14645, 0.14645, 270.0),
+            (0.5, 0.0, 270.0),
+            (0.85355, 0.14645, 270.0),
+        ],
+    ),
+    (
+        "star12",
+        &[
+            (0.93301, 0.25, 0.0),
+            (1.0, 0.5, 0.0),
+            (0.93301, 0.75, 0.0),
+            (0.75, 0.93301, 90.0),
+            (0.5, 1.0, 90.0),
+            (0.25, 0.93301, 90.0),
+            (0.06699, 0.75, 180.0),
+            (0.0, 0.5, 180.0),
+            (0.06699, 0.25, 180.0),
+            (0.25, 0.06699, 270.0),
+            (0.5, 0.0, 270.0),
+            (0.75, 0.06699, 270.0),
+        ],
+    ),
+    (
+        "star16",
+        &[
+            (0.85355, 0.14644, 0.0),
+            (0.96194, 0.30866, 0.0),
+            (1.0, 0.5, 0.0),
+            (0.96194, 0.69134, 0.0),
+            (0.85355, 0.85355, 0.0),
+            (0.69134, 0.96194, 90.0),
+            (0.5, 1.0, 90.0),
+            (0.30866, 0.96194, 90.0),
+            (0.14644, 0.85355, 180.0),
+            (0.03806, 0.69134, 180.0),
+            (0.0, 0.5, 180.0),
+            (0.03806, 0.30866, 180.0),
+            (0.14644, 0.14644, 180.0),
+            (0.30866, 0.03806, 270.0),
+            (0.5, 0.0, 270.0),
+            (0.69134, 0.03806, 270.0),
+        ],
+    ),
+    ("star24", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("star32", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("irregularSeal1", &[(0.67231, 0.0, 270.0), (0.0, 0.39884, 180.0), (0.39282, 1.0, 90.0), (1.0, 0.61528, 0.0)]),
+    ("irregularSeal2", &[(0.45009, 0.08736, 270.0), (0.0, 0.59616, 180.0), (0.53759, 0.87231, 90.0), (1.0, 0.30764, 0.0)]),
+    ("ribbon", &[(0.5, 0.16667, 270.0), (0.125, 0.41667, 180.0), (0.5, 1.0, 90.0), (0.875, 0.41667, 0.0)]),
+    ("ribbon2", &[(0.5, 0.0, 270.0), (0.125, 0.58334, 180.0), (0.5, 0.83333, 90.0), (0.875, 0.58334, 0.0)]),
+    ("ellipseRibbon", &[(0.5, 0.25, 270.0), (0.125, 0.42969, 180.0), (0.5, 1.0, 90.0), (0.875, 0.42969, 0.0)]),
+    ("ellipseRibbon2", &[(0.5, 0.0, 270.0), (0.125, 0.57031, 180.0), (0.5, 0.75, 90.0), (0.875, 0.57031, 0.0)]),
+    ("verticalScroll", &[(0.5, 0.0, 270.0), (0.125, 0.5, 0.0), (0.5, 1.0, 90.0), (0.875, 0.5, 180.0)]),
+    ("horizontalScroll", &[(0.5, 0.125, 90.0), (0.0, 0.5, 180.0), (0.5, 0.875, 270.0), (1.0, 0.5, 0.0)]),
+    ("wave", &[(0.5, 0.125, 90.0), (0.0, 0.5, 180.0), (0.5, 0.875, 270.0), (1.0, 0.5, 0.0)]),
+    ("doubleWave", &[(0.5, 0.0625, 90.0), (0.0, 0.5, 180.0), (0.5, 0.9375, 270.0), (1.0, 0.5, 0.0)]),
+    ("wedgeRectCallout", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0), (0.29167, 1.125, 90.0)]),
+    ("wedgeRoundRectCallout", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0), (0.29167, 1.125, 90.0)]),
+    (
+        "wedgeEllipseCallout",
+        &[
+            (0.5, 0.0, 270.0),
+            (0.14645, 0.14645, 270.0),
+            (0.14645, 0.85355, 90.0),
+            (0.5, 1.0, 90.0),
+            (0.85355, 0.85355, 90.0),
+            (1.0, 0.5, 0.0),
+            (0.85355, 0.14645, 270.0),
+            (0.29167, 1.125, 108.43),
+        ],
+    ),
+    ("cloudCallout", &[(0.0031, 0.5, 180.0), (0.5, 0.99894, 90.0), (0.99917, 0.5, 0.0), (0.5, 0.05718, 270.0), (0.29167, 1.125, 108.43)]),
+    ("borderCallout1", &[(1.0, 0.5, 0.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0)]),
+    ("borderCallout2", &[(1.0, 0.5, 0.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0)]),
+    ("borderCallout3", &[(1.0, 0.5, 0.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0)]),
+    ("accentCallout1", &[(1.0, 0.5, 0.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0)]),
+    ("accentCallout2", &[(1.0, 0.5, 0.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0)]),
+    ("accentCallout3", &[(1.0, 0.5, 0.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0)]),
+    ("accentBorderCallout1", &[(1.0, 0.5, 0.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0)]),
+    ("accentBorderCallout2", &[(1.0, 0.5, 0.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0)]),
+    ("accentBorderCallout3", &[(1.0, 0.5, 0.0), (0.5, 1.0, 90.0), (0.0, 0.5, 180.0), (0.5, 0.0, 270.0)]),
+];
 
 /// Connection sites of preset `name` with adjustment fractions `adj`, in
-/// DrawingML `idx` order. Unknown presets fall back to the four side
-/// midpoints so imported shapes stay glueable; `funnel` has none.
+/// DrawingML `idx` order, for a square box. See
+/// [`connection_sites_aspect`].
 pub fn connection_sites_for(name: &str, adj: &[f64]) -> Vec<ConnectionSite> {
-    let a = |i: usize, d: f32| adj.get(i).map_or(d, |v| (*v as f32).clamp(-1.0, 2.0));
+    connection_sites_aspect(name, adj, 1.0)
+}
+
+/// Connection sites for a box of aspect `width / height`. A glue index
+/// past the end of the list names no site: callers treat such an end as
+/// unglued (the endpoint keeps its free position), and the XLSX writer
+/// omits the glue, so files saved by older versions whose indices meant
+/// different sites degrade to a detached end rather than a repair.
+pub fn connection_sites_aspect(name: &str, adj: &[f64], aspect: f32) -> Vec<ConnectionSite> {
+    if name == "line" {
+        return vec![
+            site((0.0, 0.0), (-std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2)),
+            site((1.0, 1.0), (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2)),
+        ];
+    }
+    let Some((_, table)) = SPEC_SITES.iter().find(|(n, _)| *n == name) else {
+        return cardinal4();
+    };
+    let mut v: Vec<ConnectionSite> = table
+        .iter()
+        .map(|&(x, y, ang)| {
+            let r = ang.to_radians();
+            let snap = |v: f32| {
+                if v.abs() < 1e-6 {
+                    0.0
+                } else if (v.abs() - 1.0).abs() < 1e-6 {
+                    v.signum()
+                } else {
+                    v
+                }
+            };
+            site((x, y), (snap(r.cos()), snap(r.sin())))
+        })
+        .collect();
+    let a = |i: usize, d: f32| adj.get(i).map_or(d, |v| *v as f32);
+    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
     match name {
-        "funnel" => Vec::new(),
-        "line" => vec![radial((0.0, 0.0)), radial((1.0, 1.0))],
-        // ---- Flowchart exceptions (the rest are the four side midpoints) ----
-        "flowChartConnector" | "flowChartSummingJunction" | "flowChartOr" => ellipse8(0.5, 0.5, 0.5, 0.5),
-        "flowChartCollate" => vec![site((0.5, 0.0), (0.0, -1.0)), site((0.5, 1.0), (0.0, 1.0)), site((0.5, 0.5), (0.0, 0.0))],
-        "flowChartInputOutput" | "parallelogram" => {
-            let h = a(0, 0.25).clamp(0.0, 0.9);
-            vec![
-                site((0.5, 0.0), (0.0, -1.0)),
-                site((h / 2.0, 0.5), (-1.0, 0.0)),
-                site((0.5, 1.0), (0.0, 1.0)),
-                site((1.0 - h / 2.0, 0.5), (1.0, 0.0)),
-                site(((1.0 + h) / 2.0, 0.0), (0.0, -1.0)),
-                site(((1.0 - h) / 2.0, 1.0), (0.0, 1.0)),
-            ]
-        }
-        "flowChartMagneticDisk" => vec![
-            site((0.5, 0.0), (0.0, -1.0)),
-            site((0.0, 0.5), (-1.0, 0.0)),
-            site((0.5, 1.0), (0.0, 1.0)),
-            site((1.0, 0.5), (1.0, 0.0)),
-            // The inner edge of the disk face (the ellipse's left point).
-            site((0.78, 0.5), (1.0, 0.0)),
-        ],
-        "flowChartMagneticDrum" | "can" => {
-            let ry = a(0, 0.25).clamp(0.02, 0.49) / 2.0;
-            let mut v = cardinal4();
-            // The centre of the top face.
-            v.push(site((0.5, ry), (0.0, -1.0)));
-            v
-        }
-        n if n.starts_with("flowChart") => cardinal4(),
-        // ---- Basic ----
-        "ellipse" | "donut" | "teardrop" => ellipse8(0.5, 0.5, 0.5, 0.5),
-        "triangle" => {
-            let x = a(0, 0.5).clamp(0.0, 1.0);
-            vec![
-                site((x, 0.0), (0.0, -1.0)),
-                radial((x / 2.0, 0.5)),
-                site((0.5, 1.0), (0.0, 1.0)),
-                radial(((x + 1.0) / 2.0, 0.5)),
-                radial((0.0, 1.0)),
-                radial((1.0, 1.0)),
-            ]
-        }
-        "rtTriangle" => vec![
-            radial((0.0, 0.0)),
-            site((0.0, 0.5), (-1.0, 0.0)),
-            site((0.5, 1.0), (0.0, 1.0)),
-            radial((0.5, 0.5)),
-            radial((0.0, 1.0)),
-            radial((1.0, 1.0)),
-        ],
-        "pentagon" => {
-            let v = regular(5, -std::f32::consts::FRAC_PI_2);
-            vec![radial(v[0]), radial(v[4]), site((0.5, 1.0), (0.0, 1.0)), radial(v[1]), radial(v[3]), radial(v[2])]
+        // Callout tip: adjustments are centre-relative and the tip may
+        // sit outside the box (default below-left of centre).
+        "wedgeRectCallout" | "wedgeRoundRectCallout" | "wedgeEllipseCallout" | "cloudCallout" => {
+            if adj.len() >= 2 {
+                let tip = (0.5 + a(0, -0.20833), 0.5 + a(1, 0.625));
+                if let Some(last) = v.last_mut() {
+                    last.pos = tip;
+                }
+            }
         }
         "hexagon" => {
             let h = a(0, 0.25).clamp(0.0, 0.5);
-            let mut v = cardinal4();
-            v.extend([(h, 0.0), (1.0 - h, 0.0), (1.0 - h, 1.0), (h, 1.0)].into_iter().map(radial));
-            v
+            let dy = 0.5 * aspect.min(1.0);
+            v[1].pos = (1.0 - h, 0.5 + dy);
+            v[2].pos = (h, 0.5 + dy);
+            v[4].pos = (h, 0.5 - dy);
+            v[5].pos = (1.0 - h, 0.5 - dy);
         }
         "octagon" => {
             let h = a(0, 0.29289).clamp(0.0, 0.5);
-            [(h, 0.0), (1.0 - h, 0.0), (1.0, h), (1.0, 1.0 - h), (1.0 - h, 1.0), (h, 1.0), (0.0, 1.0 - h), (0.0, h)].into_iter().map(radial).collect()
+            v[0].pos.1 = h;
+            v[1].pos.1 = 1.0 - h;
+            v[2].pos.0 = 1.0 - h;
+            v[3].pos.0 = h;
+            v[4].pos.1 = 1.0 - h;
+            v[5].pos.1 = h;
+            v[6].pos.0 = h;
+            v[7].pos.0 = 1.0 - h;
         }
-        "trapezoid" => {
-            let h = a(0, 0.2).clamp(0.0, 0.5);
-            vec![
-                site((0.5, 0.0), (0.0, -1.0)),
-                site((h / 2.0, 0.5), (-1.0, 0.0)),
-                site((0.5, 1.0), (0.0, 1.0)),
-                site((1.0 - h / 2.0, 0.5), (1.0, 0.0)),
-            ]
+        "triangle" => {
+            let x = a(0, 0.5).clamp(0.0, 1.0);
+            v[0].pos.0 = x;
+            v[1].pos.0 = x / 2.0;
+            v[5].pos.0 = (x + 1.0) / 2.0;
         }
-        "bevel" => {
-            let mut v = cardinal4();
-            v.extend([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].into_iter().map(radial));
-            v
+        "parallelogram" => {
+            let h = a(0, 0.25).clamp(0.0, 0.9);
+            v[1].pos.0 = (1.0 + h) / 2.0;
+            v[2].pos.0 = 1.0 - h / 2.0;
+            v[3].pos.0 = (1.0 - h) / 2.0;
+            v[5].pos.0 = h / 2.0;
         }
-        "chord" => {
-            let mut v = cardinal4();
-            v.push(radial((0.85, 0.15)));
-            v
+        "trapezoid" | "flowChartManualOperation" => {
+            let h = a(0, 0.25).clamp(0.0, 0.5);
+            v[1].pos.0 = h / 2.0;
+            v[3].pos.0 = 1.0 - h / 2.0;
         }
-        "pie" => {
-            let mut v = cardinal4();
-            v.push(site((0.5, 0.5), (0.0, 0.0)));
-            v.push(radial((0.85, 0.85)));
-            v
-        }
-        "arc" => vec![site((0.0, 0.5), (-1.0, 0.0)), site((0.5, 1.0), (0.0, 1.0)), site((1.0, 0.5), (1.0, 0.0))],
-        "corner" => {
-            let t = a(0, 0.5).clamp(0.05, 0.95);
-            vec![
-                site((t / 2.0, 0.0), (0.0, -1.0)),
-                site((0.0, 0.5), (-1.0, 0.0)),
-                site((0.5, 1.0), (0.0, 1.0)),
-                site((1.0, 1.0 - t / 2.0), (1.0, 0.0)),
-            ]
-        }
-        "diagStripe" => {
-            let t = a(0, 0.5).clamp(0.05, 0.95);
-            vec![
-                site((1.0 - t / 2.0, 0.0), (0.0, -1.0)),
-                site((0.0, 1.0 - t / 2.0), (-1.0, 0.0)),
-                site((t / 2.0, 1.0), (0.0, 1.0)),
-                site((1.0, t / 2.0), (1.0, 0.0)),
-            ]
-        }
-        "moon" => vec![site((0.5, 0.0), (0.0, -1.0)), site((0.0, 0.5), (-1.0, 0.0)), site((0.5, 1.0), (0.0, 1.0)), site((0.72, 0.5), (1.0, 0.0))],
-        "heart" => vec![site((0.5, 0.25), (0.0, -1.0)), site((0.5, 1.0), (0.0, 1.0))],
-        "lightningBolt" => {
-            [(0.55, 0.0), (0.15, 0.55), (0.42, 0.55), (0.30, 1.0), (0.85, 0.42), (0.55, 0.42), (0.78, 0.0)].into_iter().map(radial).collect()
-        }
-        "cube" => {
-            let d = a(0, 0.25).clamp(0.02, 0.8);
-            vec![
-                site(((1.0 - d) / 2.0 + d / 2.0, d / 2.0), (0.0, -1.0)),
-                site((0.0, (1.0 + d) / 2.0), (-1.0, 0.0)),
-                site(((1.0 - d) / 2.0, 1.0), (0.0, 1.0)),
-                site((1.0, (1.0 - d) / 2.0), (1.0, 0.0)),
-                radial((1.0 - d, d)),
-                radial((1.0, 0.0)),
-            ]
-        }
-        "gear6" => around(6, 0.44, std::f32::consts::PI / 6.0),
-        "gear9" => around(9, 0.44, std::f32::consts::PI / 9.0),
-        "mathMinus" => {
-            vec![site((0.5, 0.375), (0.0, -1.0)), site((0.0, 0.5), (-1.0, 0.0)), site((0.5, 0.625), (0.0, 1.0)), site((1.0, 0.5), (1.0, 0.0))]
-        }
-        "mathMultiply" => [(0.15, 0.15), (0.15, 0.85), (0.85, 0.85), (0.85, 0.15)].into_iter().map(radial).collect(),
-        "mathDivide" => {
-            vec![site((0.5, 0.05), (0.0, -1.0)), site((0.0, 0.5), (-1.0, 0.0)), site((0.5, 0.95), (0.0, 1.0)), site((1.0, 0.5), (1.0, 0.0))]
-        }
-        "mathEqual" | "mathNotEqual" => vec![
-            site((0.5, 0.28), (0.0, -1.0)),
-            site((0.0, 0.36), (-1.0, 0.0)),
-            site((0.5, 0.72), (0.0, 1.0)),
-            site((1.0, 0.36), (1.0, 0.0)),
-            site((0.0, 0.64), (-1.0, 0.0)),
-            site((1.0, 0.64), (1.0, 0.0)),
-        ],
-        // ---- Arrows (cardinal order: top, left, bottom, right) ----
-        "rightArrow" | "stripedRightArrow" | "notchedRightArrow" => {
-            let head = a(1, 0.5).clamp(0.05, 0.95);
-            vec![
-                site((1.0 - head, 0.0), (0.0, -1.0)),
-                site((0.0, 0.5), (-1.0, 0.0)),
-                site((1.0 - head, 1.0), (0.0, 1.0)),
-                site((1.0, 0.5), (1.0, 0.0)),
-            ]
-        }
-        "leftArrow" => vec![site((0.5, 0.0), (0.0, -1.0)), site((0.0, 0.5), (-1.0, 0.0)), site((0.5, 1.0), (0.0, 1.0)), site((1.0, 0.5), (1.0, 0.0))],
-        "upArrow" => vec![site((0.5, 0.0), (0.0, -1.0)), site((0.0, 0.5), (-1.0, 0.0)), site((0.5, 1.0), (0.0, 1.0)), site((1.0, 0.5), (1.0, 0.0))],
-        "downArrow" => cardinal4(),
         "leftRightArrow" => {
-            let mut v = cardinal4();
-            v.push(site((0.28, 0.0), (0.0, -1.0)));
-            v.push(site((0.72, 0.0), (0.0, -1.0)));
-            v
+            // Head length is a fraction of the short side.
+            let x2 = (a(1, 0.5).clamp(0.0, 1.0) / aspect.max(1.0)).min(0.5);
+            v[1].pos.0 = 1.0 - x2;
+            v[2].pos.0 = x2;
+            v[4].pos.0 = x2;
+            v[5].pos.0 = 1.0 - x2;
         }
         "upDownArrow" => {
-            let mut v = cardinal4();
-            v.push(site((0.0, 0.28), (-1.0, 0.0)));
-            v.push(site((0.0, 0.72), (-1.0, 0.0)));
-            v
+            let y2 = (a(1, 0.5).clamp(0.0, 1.0) * aspect.min(1.0)).min(0.5);
+            v[1].pos.1 = y2;
+            v[3].pos.1 = 1.0 - y2;
+            v[5].pos.1 = 1.0 - y2;
+            v[7].pos.1 = y2;
         }
-        "chevron" => {
-            vec![site((0.375, 0.0), (0.0, -1.0)), site((0.25, 0.5), (-1.0, 0.0)), site((0.375, 1.0), (0.0, 1.0)), site((1.0, 0.5), (1.0, 0.0))]
+        "can" => {
+            v[0].pos.1 = a(0, 0.25).clamp(0.0, 0.5);
         }
-        "bentArrow" | "bentUpArrow" => {
-            vec![site((0.81, 0.0), (0.0, -1.0)), site((0.0, 0.81), (-1.0, 0.0)), site((0.4, 1.0), (0.0, 1.0)), site((1.0, 0.38), (1.0, 0.0))]
-        }
-        "uturnArrow" => {
-            vec![site((0.5, 0.0), (0.0, -1.0)), site((0.08, 1.0), (0.0, 1.0)), site((0.2, 1.0), (0.0, 1.0)), site((0.92, 1.0), (0.0, 1.0))]
-        }
-        // ---- Stars and banners: one site per outer point ----
-        "star4" => around(4, 0.5, 0.0),
-        "star5" => around(5, 0.5, 0.0),
-        "star6" => around(6, 0.5, 0.0),
-        "star7" => around(7, 0.5, 0.0),
-        "star8" => around(8, 0.5, 0.0),
-        "star12" => around(12, 0.5, 0.0),
-        "star16" => around(16, 0.5, 0.0),
-        "star24" => around(24, 0.5, 0.0),
-        "star32" => around(32, 0.5, 0.0),
-        "irregularSeal1" | "irregularSeal2" => around(5, 0.5, 0.0),
-        // ---- Callouts ----
-        "wedgeRectCallout" | "wedgeRoundRectCallout" => {
-            let tip = (a(0, 0.75).clamp(0.0, 1.0), a(1, 1.0).clamp(0.0, 1.0));
-            vec![
-                site((0.425, 0.0), (0.0, -1.0)),
-                site((0.0, 0.36), (-1.0, 0.0)),
-                site((0.425, 0.72), (0.0, 1.0)),
-                site((0.85, 0.36), (1.0, 0.0)),
-                radial(tip),
-            ]
-        }
-        "wedgeEllipseCallout" => {
-            let tip = (a(0, 0.75).clamp(0.0, 1.0), a(1, 1.0).clamp(0.0, 1.0));
-            let mut v = ellipse8(0.42, 0.36, 0.42, 0.36);
-            v.push(radial(tip));
-            v
-        }
-        "cloudCallout" => {
-            let mut v = cardinal4();
-            v.push(site((0.32, 0.98), (0.0, 1.0)));
-            v
-        }
-        "borderCallout1"
-        | "borderCallout2"
-        | "borderCallout3"
-        | "accentCallout1"
-        | "accentCallout2"
-        | "accentCallout3"
-        | "accentBorderCallout1"
-        | "accentBorderCallout2"
-        | "accentBorderCallout3" => {
-            vec![site((0.4, 0.0), (0.0, -1.0)), site((0.0, 0.35), (-1.0, 0.0)), site((0.4, 0.7), (0.0, 1.0)), site((0.8, 0.35), (1.0, 0.0))]
-        }
-        // Rectangles and everything else (round/snip variants, diamond,
-        // homePlate, frame, halfFrame, plus, sun, cloud, foldedCorner,
-        // plaque, blockArc, quad/curved/circular/swoosh arrows, ribbons,
-        // scrolls, waves, and unknown presets): the four side midpoints,
-        // which for diamond/homePlate/quadArrow are the vertices.
-        _ => cardinal4(),
+        _ => {}
     }
+    v
 }
 
 /// Outward direction of site `idx` of preset `name`, for painters that only
 /// have the glue index. `(0, 0)` when the index names no site.
 pub fn site_dir_for(name: &str, adj: &[f64], idx: u8) -> Pt {
     connection_sites_for(name, adj).get(usize::from(idx)).map_or((0.0, 0.0), |s| s.dir)
+}
+
+/// [`site_dir_for`] for a box of aspect `width / height`.
+pub fn site_dir_aspect(name: &str, adj: &[f64], idx: u8, aspect: f32) -> Pt {
+    connection_sites_aspect(name, adj, aspect).get(usize::from(idx)).map_or((0.0, 0.0), |s| s.dir)
 }
 
 /// Ear-clipping triangulation of one simple polygon (either winding).
@@ -1153,6 +1527,9 @@ pub fn triangulate_subpaths(subs: &[Poly]) -> (Vec<Pt>, Vec<[usize; 3]>) {
         }
         inside
     };
+    // A hole is smaller than its outer; hairline subpaths for internal
+    // lines may touch the outline but never contain it.
+    let area = |p: &[Pt]| (0..p.len()).map(|i| p[i].0 * p[(i + 1) % p.len()].1 - p[(i + 1) % p.len()].0 * p[i].1).sum::<f32>().abs() / 2.0;
     let mut pts: Vec<Pt> = Vec::new();
     let mut tris: Vec<[usize; 3]> = Vec::new();
     let mut used = vec![false; subs.len()];
@@ -1161,7 +1538,7 @@ pub fn triangulate_subpaths(subs: &[Poly]) -> (Vec<Pt>, Vec<[usize; 3]>) {
             continue;
         }
         // Depth: how many other subpaths contain this one. Even depth fills.
-        let depth = subs.iter().enumerate().filter(|(j, s)| *j != i && s.len() >= 3 && contains(s, subs[i][0])).count();
+        let depth = subs.iter().enumerate().filter(|(j, s)| *j != i && s.len() >= 3 && area(s) > area(&subs[i]) && contains(s, subs[i][0])).count();
         if depth % 2 == 1 {
             continue; // a hole: handled with its outer
         }
@@ -1171,7 +1548,8 @@ pub fn triangulate_subpaths(subs: &[Poly]) -> (Vec<Pt>, Vec<[usize; 3]>) {
             if j == i || used[j] || subs[j].len() < 3 || !contains(&subs[i], subs[j][0]) {
                 continue;
             }
-            let inner_depth = subs.iter().enumerate().filter(|(k, s)| *k != j && s.len() >= 3 && contains(s, subs[j][0])).count();
+            let inner_depth =
+                subs.iter().enumerate().filter(|(k, s)| *k != j && s.len() >= 3 && area(s) > area(&subs[j]) && contains(s, subs[j][0])).count();
             if inner_depth % 2 == 0 {
                 continue; // an island inside a hole fills on its own pass
             }
@@ -2045,10 +2423,13 @@ mod tests {
         for p in PRESETS {
             let subs = preset_subpaths(p.name, &[]).unwrap_or_else(|| panic!("no geometry for {}", p.name));
             assert!(subs.iter().all(|s| s.len() >= 3), "{}", p.name);
+            // Callout tips/leaders sit outside the box by design
+            // (centre-relative adjustments); everything else is inside.
+            let callout = p.name.contains("Callout");
             assert!(
-                subs.iter()
-                    .flatten()
-                    .all(|q| q.0.is_finite() && q.1.is_finite() && (-0.001..=1.001).contains(&q.0) && (-0.001..=1.001).contains(&q.1)),
+                subs.iter().flatten().all(|q| {
+                    q.0.is_finite() && q.1.is_finite() && (callout || ((-0.001..=1.001).contains(&q.0) && (-0.001..=1.001).contains(&q.1)))
+                }),
                 "geometry outside unit box: {}",
                 p.name
             );
@@ -2274,71 +2655,95 @@ mod tests {
     }
 
     #[test]
-    fn connection_site_counts_match_the_excel_survey() {
+    fn connection_sites_match_ecma376() {
         let count = |name: &str| connection_sites_for(name, &[]).len();
-        // Rectangles and flowchart shapes: four side midpoints.
-        for name in [
-            "rect",
-            "roundRect",
-            "round1Rect",
-            "snip2DiagRect",
-            "flowChartProcess",
-            "flowChartDecision",
-            "flowChartDocument",
-            "flowChartMagneticTape",
-            "diamond",
-            "homePlate",
-            "trapezoid",
-        ] {
+        // Rectangles and most flowchart shapes: four sites.
+        for name in ["rect", "roundRect", "flowChartProcess", "flowChartDecision", "diamond", "homePlate", "trapezoid"] {
             assert_eq!(count(name), 4, "{name}");
         }
-        // Circle-like: eight. Flowchart exceptions.
+        // Circle-like: eight, in spec order (top, upper-left, left, ...).
         for name in ["ellipse", "donut", "flowChartConnector", "flowChartSummingJunction", "flowChartOr"] {
             assert_eq!(count(name), 8, "{name}");
         }
+        let ellipse = connection_sites_for("ellipse", &[]);
+        assert_eq!(ellipse[0].pos, (0.5, 0.0));
+        assert!(ellipse[1].pos.0 < 0.2 && ellipse[1].pos.1 < 0.2, "upper-left second: {ellipse:?}");
+        assert_eq!(ellipse[2].pos, (0.0, 0.5));
+        assert_eq!(ellipse[6].pos, (1.0, 0.5));
+        // Flowchart exceptions.
         assert_eq!(count("flowChartCollate"), 3);
         assert_eq!(count("flowChartInputOutput"), 6);
         assert_eq!(count("flowChartMagneticDisk"), 5);
         assert_eq!(count("flowChartMagneticDrum"), 5);
-        // Polygons on vertices (hexagon also top/bottom midpoints).
+        // Hexagon: six vertices only, right vertex first; no top/bottom
+        // edge midpoints, so idx 6+ names no site.
+        assert_eq!(count("hexagon"), 6);
+        let hex = connection_sites_for("hexagon", &[]);
+        assert_eq!(hex[0].pos, (1.0, 0.5), "right vertex");
+        assert_eq!(hex[1].pos, (0.75, 1.0), "right-bottom vertex");
+        assert_eq!(hex[3].pos, (0.0, 0.5), "left vertex");
+        assert_eq!(hex[5].pos, (0.75, 0.0), "right-top vertex");
         assert_eq!(count("triangle"), 6);
         assert_eq!(count("pentagon"), 6);
-        assert_eq!(count("hexagon"), 8);
         assert_eq!(count("octagon"), 8);
         assert_eq!(count("parallelogram"), 6);
-        // Funnel none; gears one per tooth, offset from the teeth.
+        // Funnel none; gears one per tooth, on the tooth tips.
         assert_eq!(count("funnel"), 0);
         assert_eq!(count("gear6"), 6);
         assert_eq!(count("gear9"), 9);
         let gear = connection_sites_for("gear6", &[]);
-        assert!(gear.iter().all(|s| (s.pos.0 - 0.5).abs() > 0.01 || s.pos.1 > 0.2), "no site on the top tooth: {gear:?}");
-        // Callouts: wedge/cloud five including the tip, oval eight plus
-        // tip, line callouts four.
+        assert!(gear[0].pos.0 > 0.9 && gear[0].pos.1 < 0.3, "right-upper tooth: {gear:?}");
+        assert!(gear[3].pos.0 < 0.1, "mirrored left tooth: {gear:?}");
+        assert!((gear[5].pos.0 - 0.5).abs() < 0.01 && gear[5].pos.1 < 0.05, "top tooth: {gear:?}");
+        // Callouts: wedge/cloud five including the tip below the box,
+        // oval eight with no left midpoint, line callouts four.
         assert_eq!(count("wedgeRectCallout"), 5);
         assert_eq!(count("wedgeRoundRectCallout"), 5);
         assert_eq!(count("cloudCallout"), 5);
-        assert_eq!(count("wedgeEllipseCallout"), 9);
+        assert_eq!(count("wedgeEllipseCallout"), 8);
+        let wedge = connection_sites_for("wedgeRectCallout", &[]);
+        assert!(wedge[4].pos.1 > 1.0, "tip outside the box: {wedge:?}");
+        let oval = connection_sites_for("wedgeEllipseCallout", &[]);
+        assert!(oval.iter().all(|s| s.pos != (0.0, 0.5)), "no left midpoint: {oval:?}");
         for name in ["borderCallout1", "accentCallout2", "accentBorderCallout3"] {
             assert_eq!(count(name), 4, "{name}");
         }
-        // Stars: one per point. Every catalog preset has a site list.
+        // Stars per spec (24/32-point have four), every catalog preset
+        // has a site list except the funnel.
         assert_eq!(count("star5"), 5);
         assert_eq!(count("star8"), 8);
+        assert_eq!(count("star24"), 4);
         for p in PRESETS {
             let sites = connection_sites_for(p.name, &[]);
             assert_eq!(sites.is_empty(), p.name == "funnel", "{}", p.name);
             assert!(sites.iter().all(|s| s.pos.0.is_finite() && s.pos.1.is_finite()), "{}", p.name);
         }
-        // Cardinal order is top, left, bottom, right where present, so a
-        // glued idx means the same side in Excel.
+        // Rect order is top, left, bottom, right.
         let rect = connection_sites_for("rect", &[]);
         assert_eq!(rect[0].pos, (0.5, 0.0));
         assert_eq!(rect[1].pos, (0.0, 0.5));
         assert_eq!(rect[2].pos, (0.5, 1.0));
         assert_eq!(rect[3].pos, (1.0, 0.5));
-        let hex = connection_sites_for("hexagon", &[]);
-        assert_eq!(hex[1].pos, (0.0, 0.5), "left vertex");
-        assert_eq!(hex[3].pos, (1.0, 0.5), "right vertex");
+        // Callout tip follows centre-relative adjustments; a wide
+        // left-right arrow separates its head sites.
+        let tip = connection_sites_for("wedgeRectCallout", &[0.25, -0.75]);
+        assert_eq!(tip[4].pos, (0.75, -0.25));
+        let wide = connection_sites_aspect("leftRightArrow", &[], 2.0);
+        assert!(wide[2].pos.0 < wide[1].pos.0, "head sites apart: {wide:?}");
+    }
+
+    #[test]
+    fn ribbon_and_callout_geometry_have_internal_lines() {
+        // Ribbon carries fold lines beyond the outline; the wedge
+        // callout body fills the box with the tip outside it.
+        assert!(preset_subpaths("ribbon", &[]).unwrap().len() >= 3);
+        assert!(preset_subpaths("ellipseRibbon", &[]).unwrap().len() >= 3);
+        assert!(preset_subpaths("verticalScroll", &[]).unwrap().len() >= 3);
+        let wedge = preset_subpaths("wedgeRectCallout", &[]).unwrap();
+        assert!(wedge.iter().flatten().any(|q| q.1 > 1.0), "tip below box: {wedge:?}");
+        assert!(subpaths_contain(&wedge, (0.5, 0.5)));
+        let cloud = preset_subpaths("cloudCallout", &[]).unwrap();
+        assert!(cloud.len() >= 4, "cloud plus bubbles: {}", cloud.len());
     }
 
     #[test]

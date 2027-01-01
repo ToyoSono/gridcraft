@@ -465,7 +465,8 @@ impl Sheet {
     pub fn site_pos(&self, shape_id: u32, idx: u8) -> Option<(f32, f32)> {
         let sh = self.shapes.iter().find(|s| s.id == shape_id)?;
         let (x, y, w, h) = self.anchor_box(&sh.anchor);
-        let (fx, fy) = crate::preset::connection_sites_for(sh.preset_name(), &sh.format.adj).get(usize::from(idx))?.pos;
+        let aspect = if h > 0.0 { w / h } else { 1.0 };
+        let (fx, fy) = crate::preset::connection_sites_aspect(sh.preset_name(), &sh.format.adj, aspect).get(usize::from(idx))?.pos;
         // A rotated shape's sites turn with it.
         let (mut px, mut py) = (x + fx * w, y + fy * h);
         if sh.rotation != 0.0 {
@@ -509,7 +510,9 @@ impl Sheet {
     /// Outward direction at a glued end, turned with its shape.
     pub fn site_dir(&self, shape_id: u32, idx: u8) -> (f32, f32) {
         let Some(sh) = self.shapes.iter().find(|s| s.id == shape_id) else { return (0.0, 0.0) };
-        let d = crate::preset::site_dir_for(sh.preset_name(), &sh.format.adj, idx);
+        let (_, _, w, h) = self.anchor_box(&sh.anchor);
+        let aspect = if h > 0.0 { w / h } else { 1.0 };
+        let d = crate::preset::site_dir_aspect(sh.preset_name(), &sh.format.adj, idx, aspect);
         if sh.rotation == 0.0 {
             return d;
         }
