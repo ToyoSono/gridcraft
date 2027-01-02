@@ -472,6 +472,12 @@ pub(super) fn object_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
             // Cut, Copy, Duplicate and Delete act on the whole selection when the object
             // right-clicked is one of several selected.
             items.extend([("Cut", "ui:cutObjects"), ("Copy", "ui:copyObjects"), ("Duplicate", "ui:duplicateObjects"), ("Delete", "object.delete")]);
+            if app.selected_objects.len() >= 2 {
+                items.extend([("-", ""), ("Group", "ui:groupObjects")]);
+            }
+            if kind == "group" {
+                items.extend([("-", ""), ("Ungroup", "ui:ungroupObjects"), ("Format Shape…", "ui:formatObject")]);
+            }
             if kind == "chart" {
                 items.extend([("-", ""), ("Select Data…", "ui:selectData"), ("Format Chart Area…", "ui:formatChart")]);
             }
@@ -520,6 +526,14 @@ pub(super) fn object_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
                         "ui:duplicateObjects" => {
                             app.duplicate_selected_objects();
                         }
+                        "ui:groupObjects" => match app.run("object.group", json!({"objects": app.selected_objects_json()})) {
+                            Ok(reply) => app.select_reply_objects(&reply),
+                            Err(e) => app.alert(e),
+                        },
+                        "ui:ungroupObjects" => match app.run("object.ungroup", json!({"objects": app.selected_objects_json()})) {
+                            Ok(reply) => app.select_reply_objects(&reply),
+                            Err(e) => app.alert(e),
+                        },
                         _ => {
                             app.delete_selected_objects();
                         }

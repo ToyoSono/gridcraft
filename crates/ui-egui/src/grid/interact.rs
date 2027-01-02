@@ -126,6 +126,14 @@ fn handle_object_press(app: &mut SheetApp, input: &InteractionInput<'_>) -> bool
                     app.toggle_object_selection(obj);
                     return true;
                 }
+                // Clicking a member of an already selected group steps
+                // into the group and selects the child (Excel); dragging
+                // the group (above) moves the whole group.
+                let obj = if obj.kind == ObjKind::Group && app.is_object_selected(obj) {
+                    crate::chartview::hit_child(app, geo, sh, p, obj).unwrap_or(obj)
+                } else {
+                    obj
+                };
                 app.selected_objects = vec![obj];
                 if resp.double_clicked() && app.open_object(obj) != crate::objects::OpenAction::Select {
                     return true;

@@ -55,6 +55,19 @@ fn prepare_grid_keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::R
     request_grid_ime(app, ctx, resp, geo, sh);
 }
 
+/// Esc with objects selected: inside a group it steps out to the parent
+/// group first (Excel); otherwise it clears the object selection.
+fn escape_object_selection(app: &mut SheetApp, sh: &Sheet) {
+    let parent = match app.selected_objects.as_slice() {
+        [o] => sh.parent_group(*o),
+        _ => None,
+    };
+    match parent {
+        Some(p) => app.selected_objects = vec![p],
+        None => app.selected_objects.clear(),
+    }
+}
+
 /// Grid keyboard handling when no text field has focus.
 pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Response, geo: &Geo, sh: &Sheet) {
     if keyboard_elsewhere(app, ctx, resp) {
@@ -165,7 +178,7 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
                             app.begin_edit(Some(String::new()), false);
                         }
                     }
-                    Key::Escape if !app.selected_objects.is_empty() => app.selected_objects.clear(),
+                    Key::Escape if !app.selected_objects.is_empty() => escape_object_selection(app, sh),
                     Key::Escape => cancel_pending_and_selection_mode(app),
                     Key::Space if !cmd && !shift && is_checkbox(sh, app) => app.run_or_alert("cell.toggleCheckbox", json!({})),
                     // F8 Extend Selection, Shift+F8 Add or Remove Selection: each toggles its mode.

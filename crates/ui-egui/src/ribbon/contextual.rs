@@ -199,4 +199,18 @@ pub(super) fn shape_format(app: &mut SheetApp, ui: &mut Ui) {
     if big_button(ui, Icon::Settings, "Format\nPane", "Format shape or picture pane", false).clicked() {
         app.grid.pane = Some("formatObject".into());
     }
+    if app.selected_objects.len() >= 2 && big_button(ui, Icon::Shapes, "Group", "Group objects (Ctrl+G)", false).clicked() {
+        match app.run("object.group", json!({"objects": app.selected_objects_json()})) {
+            Ok(reply) => app.select_reply_objects(&reply),
+            Err(e) => app.alert(e),
+        }
+    }
+    if app.selected_objects.iter().any(|o| o.kind == gridcraft_engine::model::ObjKind::Group)
+        && big_button(ui, Icon::Shapes, "Ungroup", "Ungroup objects (Ctrl+Shift+G)", false).clicked()
+    {
+        match app.run("object.ungroup", json!({"objects": app.selected_objects_json()})) {
+            Ok(reply) => app.select_reply_objects(&reply),
+            Err(e) => app.alert(e),
+        }
+    }
 }

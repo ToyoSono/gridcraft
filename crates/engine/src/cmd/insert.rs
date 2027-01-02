@@ -28,8 +28,9 @@ use chart::{chart_delete, chart_set, chart_switch, insert_chart};
 use cond_format::{add_cf, clear_cf, insert_icon, manage_cf};
 use links::{comment, delete_comment, insert_link, open_link, reply_comment, resolve_comment, show_note};
 use objects::{
-    connector_set_end, connector_set_route, copy_external_objects, copy_objects, delete_object, duplicate_objects, format_objects, insert_connector,
-    insert_picture, insert_shape, insert_sparkline, move_object, paste_external_objects, paste_objects, set_anchor_mode, shape_set_text,
+    connector_set_end, connector_set_route, copy_external_objects, copy_objects, delete_object, duplicate_objects, format_objects, group_objects,
+    insert_connector, insert_picture, insert_shape, insert_sparkline, move_object, paste_external_objects, paste_objects, set_anchor_mode,
+    shape_set_text, ungroup_objects,
 };
 use table::{format_as_table, insert_table, table_convert, table_flag, table_rename, table_style, table_total_fn};
 pub fn specs() -> Vec<CommandSpec> {
@@ -260,6 +261,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "{kind: shape|image, id} or {objects: [{kind, id}, …]}, plus any of width?, height?, x?, y? (points; x/y from the top-left of A1), rotation? (shapes), fill?: \"#4472C4\"|auto|none (shapes), line?: \"#000000\"|auto|none (shape outline, picture border), lineWidthPt?: number|null, name?, font?, fontSize?: number|null, bold?, italic?, textColor?: \"#000000\"|null, align?: left|center|right|null, textAnchor?: top|middle|bottom|null, alt? (pictures), resetSize?: true (pictures) — one undo step; a property an object cannot take is an error",
             has_doc,
             format_objects
+        ),
+        cmd!(
+            "object.group",
+            "Group Objects",
+            ["Shape Format", "Arrange"],
+            Some("Cmd+G"),
+            "{objects: [{kind, id}, …]} (two or more) → {objects: [{kind: group, id}]} (Excel's Group; members move/resize together)",
+            has_doc,
+            group_objects
+        ),
+        cmd!(
+            "object.ungroup",
+            "Ungroup Objects",
+            ["Shape Format", "Arrange"],
+            Some("Cmd+Shift+G"),
+            "{kind: group, id} or {objects: [{kind: group, id}, …]} → {objects: [members]} (dissolves the group, members stay)",
+            has_doc,
+            ungroup_objects
         ),
         cmd!(
             "object.setAnchorMode",

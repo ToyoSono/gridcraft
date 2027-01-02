@@ -1420,10 +1420,12 @@ pub enum ObjKind {
     Slicer,
     Equation,
     Control,
+    Group,
 }
 
 impl ObjKind {
-    pub const ALL: [ObjKind; 6] = [ObjKind::Chart, ObjKind::Image, ObjKind::Shape, ObjKind::Slicer, ObjKind::Equation, ObjKind::Control];
+    pub const ALL: [ObjKind; 7] =
+        [ObjKind::Chart, ObjKind::Image, ObjKind::Shape, ObjKind::Slicer, ObjKind::Equation, ObjKind::Control, ObjKind::Group];
 
     /// The name used in command parameters.
     pub fn name(self) -> &'static str {
@@ -1434,6 +1436,7 @@ impl ObjKind {
             ObjKind::Slicer => "slicer",
             ObjKind::Equation => "equation",
             ObjKind::Control => "control",
+            ObjKind::Group => "group",
         }
     }
 
@@ -1454,6 +1457,20 @@ impl ObjRef {
     pub fn new(kind: ObjKind, id: u32) -> ObjRef {
         ObjRef { kind, id }
     }
+}
+
+/// A group of floating objects (Excel's Group, DrawingML `xdr:grpSp`). Members stay in the
+/// sheet's own lists at absolute sheet positions; the group anchor is their bounding box.
+/// A member may itself be a group (nested groups). Moving or resizing the group transforms
+/// every descendant; the group's own anchor follows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ObjectGroup {
+    pub id: u32,
+    pub anchor: Anchor,
+    /// The group's name (`cNvPr name`); empty is the default (`Group {id}`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub members: Vec<ObjRef>,
 }
 
 /// Horizontal alignment of a shape's text (`a:pPr algn`).

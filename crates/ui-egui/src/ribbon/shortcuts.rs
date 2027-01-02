@@ -47,6 +47,22 @@ pub fn shortcut(app: &mut SheetApp, key: Key, m: Modifiers) {
             app.open_dialog("find", json!({"replace": true}));
             None
         }
+        // With objects selected Ctrl/Cmd+G groups them (Ctrl+Shift+G ungroups), as in
+        // Excel; otherwise it is Go To.
+        Key::G if shift && app.selected_objects.iter().any(|o| o.kind == gridcraft_engine::model::ObjKind::Group) => {
+            match app.run("object.ungroup", json!({"objects": app.selected_objects_json()})) {
+                Ok(reply) => app.select_reply_objects(&reply),
+                Err(e) => app.alert(e),
+            }
+            None
+        }
+        Key::G if !shift && app.selected_objects.len() >= 2 => {
+            match app.run("object.group", json!({"objects": app.selected_objects_json()})) {
+                Ok(reply) => app.select_reply_objects(&reply),
+                Err(e) => app.alert(e),
+            }
+            None
+        }
         Key::G => {
             app.open_dialog("goTo", json!({}));
             None

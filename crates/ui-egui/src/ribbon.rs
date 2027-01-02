@@ -290,10 +290,12 @@ fn contextual_tabs(app: &SheetApp) -> Vec<&'static str> {
             v.push("Chart Design");
         }
         if !app.selected_objects.is_empty()
-            && app
-                .selected_objects
-                .iter()
-                .all(|o| matches!(o.kind, gridcraft_engine::model::ObjKind::Shape | gridcraft_engine::model::ObjKind::Image))
+            && app.selected_objects.iter().all(|o| {
+                matches!(
+                    o.kind,
+                    gridcraft_engine::model::ObjKind::Shape | gridcraft_engine::model::ObjKind::Image | gridcraft_engine::model::ObjKind::Group
+                )
+            })
         {
             v.push("Shape Format");
         }

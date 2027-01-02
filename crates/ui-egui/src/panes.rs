@@ -12,7 +12,8 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     // The Format pane follows the selection once open (shape/picture <-> chart), but does
     // not open by itself: opening it on selection would resize the grid under the pointer
     // mid-drag. It opens from the context menu and the Shape Format ribbon tab, as in Excel.
-    let formattable = !app.selected_objects.is_empty() && app.selected_objects.iter().all(|o| matches!(o.kind, ObjKind::Shape | ObjKind::Image));
+    let formattable =
+        !app.selected_objects.is_empty() && app.selected_objects.iter().all(|o| matches!(o.kind, ObjKind::Shape | ObjKind::Image | ObjKind::Group));
     if formattable && app.grid.pane.as_deref() == Some("formatChart") {
         app.grid.pane = Some("formatObject".into());
     } else if app.grid.pane.as_deref() == Some("formatObject") && app.selected_chart().is_some() {
@@ -705,23 +706,28 @@ fn pane_color(ui: &mut Ui, label: &str, current: Option<Color32>, none_label: &s
 /// disagrees on shows the first object's value and editing it sets every object.
 fn format_object(app: &mut SheetApp, ui: &mut Ui) {
     use gridcraft_engine::model::{Color, ShapeKind, ShapeTextAlign, ShapeTextAnchor};
-    let refs: Vec<ObjRef> = app.selected_objects.iter().copied().filter(|o| matches!(o.kind, ObjKind::Shape | ObjKind::Image)).collect();
+    let refs: Vec<ObjRef> =
+        app.selected_objects.iter().copied().filter(|o| matches!(o.kind, ObjKind::Shape | ObjKind::Image | ObjKind::Group)).collect();
+    let single_group: Option<ObjRef> = if refs.len() == 1 && refs[0].kind == ObjKind::Group { Some(refs[0]) } else { None };
     if refs.is_empty() {
         ui.label(egui::RichText::new("Select a shape or picture to format it.").italics());
         return;
     }
     let Some((shapes, images, theme, sheet)) = app.session.active().and_then(|d| {
         let sh = d.wb.active()?;
+        // A group's descendants carry its fill/line/font; its own anchor and
+        // name are the group's (size/position/name below).
+        let desc: Vec<ObjRef> = refs.iter().flat_map(|o| if o.kind == ObjKind::Group { sh.group_descendants(*o) } else { vec![*o] }).collect();
         let shapes: Vec<_> =
-            refs.iter().filter(|o| o.kind == ObjKind::Shape).filter_map(|o| sh.shapes.iter().find(|v| v.id == o.id).cloned()).collect();
+            desc.iter().filter(|o| o.kind == ObjKind::Shape).filter_map(|o| sh.shapes.iter().find(|v| v.id == o.id).cloned()).collect();
         let images: Vec<_> =
-            refs.iter().filter(|o| o.kind == ObjKind::Image).filter_map(|o| sh.images.iter().find(|v| v.id == o.id).cloned()).collect();
+            desc.iter().filter(|o| o.kind == ObjKind::Image).filter_map(|o| sh.images.iter().find(|v| v.id == o.id).cloned()).collect();
         Some((shapes, images, d.wb.theme.clone(), sh.clone()))
     }) else {
         ui.label("The object no longer exists.");
         return;
     };
-    if shapes.len() + images.len() != refs.len() {
+    if shapes.is_empty() && images.is_empty() {
         ui.label("The object no longer exists.");
         return;
     }
@@ -736,7 +742,10 @@ fn format_object(app: &mut SheetApp, ui: &mut Ui) {
         m.insert(k.into(), v);
         m
     };
-    let anchors: Vec<_> = shapes.iter().map(|v| v.anchor).chain(images.iter().map(|v| v.anchor)).collect();
+    let anchors: Vec<_> = match single_group.and_then(|g| sheet.object_anchor(g)) {
+        Some(a) => vec![a],
+        None => shapes.iter().map(|v| v.anchor).chain(images.iter().map(|v| v.anchor)).collect(),
+    };
     let mixed = |vals: &[f64]| vals.iter().any(|v| (v - vals[0]).abs() > 0.01);
     if refs.len() > 1 {
         ui.label(format!("{} objects selected. Editing a property sets it on all of them.", refs.len()));
@@ -744,7 +753,9 @@ fn format_object(app: &mut SheetApp, ui: &mut Ui) {
     // Name (one object: several would all take the same name).
     if refs.len() == 1 {
         egui::CollapsingHeader::new("Name").default_open(true).show(ui, |ui| {
-            let (current, hint) = if let Some(sp) = shapes.first() {
+            let (current, hint) = if let Some(g) = single_group.and_then(|g| sheet.groups.iter().find(|v| v.id == g.id)) {
+                (g.name.clone(), format!("Group {}", g.id))
+            } else if let Some(sp) = shapes.first() {
                 (sp.format.name.clone(), format!("{:?} {}", sp.kind, sp.id))
             } else {
                 (images[0].name.clone(), format!("Picture {}", images[0].id))

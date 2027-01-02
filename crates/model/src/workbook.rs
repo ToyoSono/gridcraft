@@ -1132,6 +1132,7 @@ impl Workbook {
                     .chain(s.tables.iter().map(|o| o.id))
                     .chain(s.slicers.iter().map(|o| o.id))
                     .chain(s.controls.iter().map(|o| o.id))
+                    .chain(s.groups.iter().map(|o| o.id))
             })
             .collect();
         used.sort_unstable();
