@@ -81,7 +81,7 @@ catalog![
     ("Flowchart", "flowChartManualOperation", "Manual Operation"),
     ("Flowchart", "flowChartConnector", "Connector"),
     ("Flowchart", "flowChartOffpageConnector", "Off-page Connector"),
-    ("Flowchart", "flowChartCard", "Card"),
+    ("Flowchart", "flowChartPunchedCard", "Card"),
     ("Flowchart", "flowChartPunchedTape", "Punched Tape"),
     ("Flowchart", "flowChartSummingJunction", "Summing Junction"),
     ("Flowchart", "flowChartOr", "Or"),
@@ -350,11 +350,29 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             Some(vec![p, sliver])
         }
         "cloud" => {
-            let bumps = [(0.30, 0.62, 0.24), (0.48, 0.40, 0.27), (0.68, 0.48, 0.24), (0.76, 0.68, 0.20), (0.55, 0.74, 0.24), (0.34, 0.76, 0.20)];
+            // Perimeter points joined by outward-bulging quadratic bumps.
+            let pts: [(f32, f32); 12] = [
+                (0.08, 0.62),
+                (0.15, 0.42),
+                (0.33, 0.30),
+                (0.52, 0.21),
+                (0.70, 0.27),
+                (0.84, 0.41),
+                (0.90, 0.59),
+                (0.82, 0.75),
+                (0.64, 0.83),
+                (0.44, 0.85),
+                (0.24, 0.79),
+                (0.10, 0.71),
+            ];
             let mut p = Vec::new();
-            for (i, &(cx, cy, r)) in bumps.iter().enumerate() {
-                let a0 = std::f32::consts::PI * (0.9 - i as f32 * 0.33);
-                p = join(p, arc(cx, cy, r, r * 0.85, a0, a0 - std::f32::consts::PI * 0.75, 10));
+            for i in 0..pts.len() {
+                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+                let out = (mid.0 - 0.5, mid.1 - 0.53);
+                let l = (out.0 * out.0 + out.1 * out.1).sqrt().max(1e-6);
+                let ctrl = (mid.0 + out.0 / l * 0.085, mid.1 + out.1 / l * 0.085);
+                p = join(p, quad(a, ctrl, b, 10));
             }
             one(p)
         }
@@ -429,23 +447,21 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             one(p)
         }
         "teardrop" => {
-            let p = cubic((0.5, 0.0), (0.95, 0.35), (1.0, 0.65), (0.85, 0.85), 20);
-            let p = join(p, arc(0.5, 0.62, 0.42, 0.38, 0.6, std::f32::consts::PI + 0.9, 24));
-            one(join(p, quad((0.08, 0.45), (0.15, 0.15), (0.5, 0.0), 12)))
+            let p = cubic((0.5, 0.0), (0.82, 0.28), (1.0, 0.55), (0.88, 0.82), 20);
+            let p = join(p, cubic((0.88, 0.82), (0.75, 1.0), (0.25, 1.0), (0.12, 0.82), 20));
+            one(join(p, cubic((0.12, 0.82), (0.02, 0.55), (0.18, 0.22), (0.5, 0.0), 20)))
         }
         "plaque" => {
+            // Concave corners: quarter arcs centred on the box corners.
             let r = a(0, 0.16667).clamp(0.02, 0.49);
-            let mut p = Vec::new();
-            for (cx, cy, a0) in [
-                (r, r, std::f32::consts::PI),
-                (1.0 - r, r, 1.5 * std::f32::consts::PI),
-                (1.0 - r, 1.0 - r, 0.0),
-                (r, 1.0 - r, std::f32::consts::FRAC_PI_2),
-            ] {
-                // Concave corner: arc bulging into the box.
-                p = join(p, arc(cx, cy, r, r, a0, a0 + std::f32::consts::FRAC_PI_2, 10));
-            }
-            one(p)
+            let mut p = poly(&[(r, 0.0), (1.0 - r, 0.0)]);
+            p = join(p, arc(1.0, 0.0, r, r, std::f32::consts::PI, std::f32::consts::FRAC_PI_2, 10));
+            p.push((1.0, 1.0 - r));
+            p = join(p, arc(1.0, 1.0, r, r, -std::f32::consts::FRAC_PI_2, -std::f32::consts::PI, 10));
+            p.push((r, 1.0));
+            p = join(p, arc(0.0, 1.0, r, r, 0.0, -std::f32::consts::FRAC_PI_2, 10));
+            p.push((0.0, r));
+            one(join(p, arc(0.0, 0.0, r, r, std::f32::consts::FRAC_PI_2, 0.0, 10)))
         }
         "funnel" => one(poly(&[(0.0, 0.0), (1.0, 0.0), (0.62, 0.55), (0.62, 1.0), (0.38, 1.0), (0.38, 0.55)])),
         "gear6" | "gear9" => {
@@ -485,7 +501,9 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
                     ][i];
                     p = join(p, round(cx, cy, a0));
                 } else if corners[i] {
-                    p = join(p, snip(starts[i].0, starts[i].1));
+                    // Not `join`: it skips the first point, which is the
+                    // snip's only point, slanting the whole edge.
+                    p.extend(snip(starts[i].0, starts[i].1));
                     let (x, y) = [(1.0, r), (1.0 - r, 1.0), (0.0, 1.0 - r), (r, 0.0)][i];
                     p.push((x, y));
                 } else {
@@ -529,7 +547,7 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
         }
         "flowChartManualInput" => one(poly(&[(0.0, 0.2), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])),
         "flowChartOffpageConnector" => one(poly(&[(0.0, 0.0), (1.0, 0.0), (1.0, 0.72), (0.5, 1.0), (0.0, 0.72)])),
-        "flowChartCard" => {
+        "flowChartPunchedCard" => {
             let h = a(0, 0.2);
             one(poly(&[(h, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, h)]))
         }
@@ -598,24 +616,34 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
         }
         "upDownArrow" => one(transpose(&preset_subpaths("leftRightArrow", &[])?.into_iter().next()?)),
         "quadArrow" => {
-            let (h, t) = (0.3, 0.36);
+            // Head length / head half-width / shaft half-width (adj
+            // defaults 0.225 each in the spec, drawn a touch bolder).
+            let (hl, hw, sw) = (0.26, 0.21, 0.12);
+            let (c, l, r) = (0.5, 0.5 - sw, 0.5 + sw);
             one(poly(&[
-                (0.5, 0.0),
-                (1.0 - h, t),
-                (1.0 - t, t),
-                (1.0 - t, h),
-                (1.0, 0.5),
-                (1.0 - t, 1.0 - h),
-                (1.0 - t, 1.0 - t),
-                (1.0 - h, 1.0 - t),
-                (0.5, 1.0),
-                (h, 1.0 - t),
-                (t, 1.0 - t),
-                (t, 1.0 - h),
-                (0.0, 0.5),
-                (t, h),
-                (t, t),
-                (h, t),
+                (c, 0.0),
+                (c + hw, hl),
+                (r, hl),
+                (r, l),
+                (1.0 - hl, l),
+                (1.0 - hl, c - hw),
+                (1.0, c),
+                (1.0 - hl, c + hw),
+                (1.0 - hl, r),
+                (r, r),
+                (r, 1.0 - hl),
+                (c + hw, 1.0 - hl),
+                (c, 1.0),
+                (c - hw, 1.0 - hl),
+                (l, 1.0 - hl),
+                (l, r),
+                (hl, r),
+                (hl, c + hw),
+                (0.0, c),
+                (hl, c - hw),
+                (l, l),
+                (l, hl),
+                (c - hw, hl),
             ]))
         }
         "chevron" => {
@@ -636,41 +664,48 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             ])
         }
         "bentArrow" => {
-            one(poly(&[(0.0, 0.62), (0.62, 0.62), (0.62, 0.38), (0.42, 0.38), (0.81, 0.0), (1.0, 0.38), (0.81, 0.38), (0.81, 1.0), (0.0, 1.0)]))
+            // Curved 90-degree bend (bentUpArrow is the sharp one):
+            // horizontal shaft along the bottom, quarter-arc inner and
+            // outer corners, head pointing up at the right.
+            let mut p = poly(&[(0.0, 0.75), (0.5, 0.75)]);
+            p = join(p, arc(0.5, 0.625, 0.125, 0.125, std::f32::consts::FRAC_PI_2, 0.0, 12));
+            p.extend(poly(&[(0.625, 0.375), (0.5, 0.375), (0.75, 0.0), (1.0, 0.375), (0.875, 0.375), (0.875, 0.75)]));
+            p = join(p, arc(0.75, 0.75, 0.125, 0.125, 0.0, std::f32::consts::FRAC_PI_2, 12));
+            p.extend(poly(&[(0.0, 1.0)]));
+            one(p)
         }
         "bentUpArrow" => {
-            one(poly(&[(0.0, 1.0), (0.0, 0.62), (0.62, 0.62), (0.62, 0.38), (0.42, 0.38), (0.81, 0.0), (1.0, 0.38), (0.81, 0.38), (0.81, 1.0)]))
-        }
-        "uturnArrow" => {
-            let mut p = arc(0.5, 0.42, 0.42, 0.42, std::f32::consts::PI, std::f32::consts::TAU, 24);
-            p.extend(poly(&[(0.92, 1.0), (0.68, 1.0), (0.68, 0.42)]));
-            p = join(p, arc(0.5, 0.42, 0.18, 0.18, 0.0, -std::f32::consts::PI, 16));
-            p.extend(poly(&[(0.32, 0.72), (0.14, 0.72), (0.32, 1.0), (0.5, 0.72), (0.32, 0.72)]));
-            // Simplify: outer U plus arrowhead at lower left.
-            let _ = p;
+            // Sharp 90-degree bend, head pointing up at the right.
             one(poly(&[
-                (0.08, 1.0),
-                (0.08, 0.42),
-                (0.5, 0.0),
-                (0.92, 0.42),
-                (0.92, 1.0),
-                (0.68, 1.0),
-                (0.68, 0.42),
-                (0.5, 0.24),
-                (0.32, 0.42),
-                (0.32, 0.72),
-                (0.5, 0.72),
-                (0.2, 1.0),
-                (0.0, 0.72),
-                (0.08, 0.72),
+                (0.0, 1.0),
+                (0.0, 0.75),
+                (0.625, 0.75),
+                (0.625, 0.375),
+                (0.5, 0.375),
+                (0.75, 0.0),
+                (1.0, 0.375),
+                (0.875, 0.375),
+                (0.875, 1.0),
             ]))
         }
+        "uturnArrow" => {
+            // Down-pointing head on the left leg, U over the top, plain
+            // right leg.
+            let mut p = poly(&[(0.26, 1.0), (0.5, 0.72), (0.38, 0.72), (0.38, 0.42)]);
+            p = join(p, arc(0.5, 0.42, 0.12, 0.12, std::f32::consts::PI, std::f32::consts::TAU, 16));
+            p.extend(poly(&[(0.62, 1.0), (0.86, 1.0), (0.86, 0.42)]));
+            p = join(p, arc(0.5, 0.42, 0.36, 0.36, 0.0, -std::f32::consts::PI, 24));
+            p.extend(poly(&[(0.14, 0.72), (0.02, 0.72)]));
+            one(p)
+        }
         "curvedRightArrow" | "curvedLeftArrow" | "curvedUpArrow" | "curvedDownArrow" => {
-            let mut p = arc(0.5, 0.55, 0.5, 0.45, std::f32::consts::PI, std::f32::consts::TAU * 0.92, 28);
-            p.extend(poly(&[(1.0, 0.55), (0.72, 0.30), (0.74, 0.62)]));
-            p = join(p, arc(0.5, 0.55, 0.26, 0.22, std::f32::consts::TAU * 0.9, std::f32::consts::PI, 24));
-            p.push((0.0, 1.0));
-            p.push((0.24, 1.0));
+            // Thick arc band from the lower left, head at the upper
+            // right pointing right; other directions are flips of it.
+            let (cx, cy) = (0.47, 0.58);
+            let (a0, a1) = (2.35_f32, 5.15_f32);
+            let mut p = arc(cx, cy, 0.47, 0.47, a0, a1, 36);
+            p.extend(poly(&[(1.0, 0.22), (0.60, 0.52)]));
+            p = join(p, arc(cx, cy, 0.25, 0.25, a1, a0, 28));
             let p = match name {
                 "curvedLeftArrow" => flip_x(&p),
                 "curvedUpArrow" => transpose(&flip_x(&p)),
@@ -680,19 +715,30 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             one(p)
         }
         "circularArrow" | "leftRightCircularArrow" => {
-            let mut p = arc(0.5, 0.5, 0.5, 0.5, -0.4, std::f32::consts::TAU - 1.1, 40);
-            p.extend(poly(&[(0.98, 0.18), (0.66, 0.02), (0.72, 0.34)]));
-            p = join(p, arc(0.5, 0.5, 0.26, 0.26, std::f32::consts::TAU - 1.2, -0.3, 32));
             if name == "leftRightCircularArrow" {
-                let q = flip_x(&flip_y(&p));
-                return Some(vec![p, q]);
+                // Two half bands: top head pointing right, bottom head
+                // pointing left, no overlap.
+                let top = {
+                    let mut p = arc(0.5, 0.5, 0.5, 0.5, std::f32::consts::PI, std::f32::consts::TAU - 0.5, 32);
+                    p.extend(poly(&[(1.0, 0.52), (0.66, 0.40)]));
+                    join(p, arc(0.5, 0.5, 0.24, 0.24, -0.38, -std::f32::consts::PI, 24))
+                };
+                let bottom = flip_x(&flip_y(&top));
+                return Some(vec![top, bottom]);
             }
+            // Ring band with a gap at the upper right; the head sits at
+            // the top end, pointing clockwise.
+            let a_end = -1.35_f32; // -77 degrees
+            let a_gap = 0.35_f32; // 20 degrees
+            let mut p = arc(0.5, 0.5, 0.5, 0.5, a_end, a_gap - std::f32::consts::TAU, 48);
+            p = join(p, arc(0.5, 0.5, 0.24, 0.24, a_gap, a_end + std::f32::consts::TAU, 40));
+            p.push((1.0, 0.20));
             one(p)
         }
         "swooshArrow" => {
-            let mut p = cubic((0.0, 0.85), (0.45, 0.75), (0.7, 0.45), (0.82, 0.18), 20);
-            p.extend(poly(&[(1.0, 0.0), (0.88, 0.42), (0.74, 0.30)]));
-            p = join(p, cubic((0.74, 0.30), (0.55, 0.62), (0.3, 0.92), (0.0, 1.0), 20));
+            let mut p = cubic((0.0, 1.0), (0.42, 0.92), (0.68, 0.55), (0.80, 0.32), 20);
+            p.extend(poly(&[(1.0, 0.0), (0.60, 0.02)]));
+            p = join(p, cubic((0.60, 0.02), (0.52, 0.40), (0.32, 0.68), (0.0, 0.78), 20));
             one(p)
         }
         // ---- Stars and banners ----
@@ -836,11 +882,11 @@ fn callout_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             let base = if dy.abs() >= dx.abs() {
                 let y = if dy >= 0.0 { 1.0 } else { 0.0 };
                 let cx = tip.0.clamp(0.17, 0.83);
-                ((cx - 0.125, y), (cx + 0.125, y))
+                ((cx - 0.17, y), (cx + 0.17, y))
             } else {
                 let x = if dx >= 0.0 { 1.0 } else { 0.0 };
                 let cy = tip.1.clamp(0.17, 0.83);
-                ((x, cy - 0.125), (x, cy + 0.125))
+                ((x, cy - 0.17), (x, cy + 0.17))
             };
             let body = match name {
                 "wedgeRoundRectCallout" => round_rect(0.0, 0.0, 1.0, 1.0, a(2, 0.16667)),
@@ -853,7 +899,7 @@ fn callout_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             let tip = (0.5 + a(0, -0.20833), 0.5 + a(1, 0.625));
             let mut v = preset_subpaths("cloud", &[])?;
             // Three shrinking bubbles from the cloud toward the tip.
-            for (t, r) in [(0.45, 0.083), (0.72, 0.056), (0.92, 0.028)] {
+            for (t, r) in [(0.62, 0.070), (0.82, 0.048), (0.96, 0.026)] {
                 let c = (0.5 + (tip.0 - 0.5) * t, 0.5 + (tip.1 - 0.5) * t);
                 v.push(ellipse(c.0, c.1, r, r));
             }
@@ -876,9 +922,17 @@ fn callout_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
                 _ => &[(0.1875, -0.08333), (0.1875, -0.16667), (1.0, -0.16667), (1.12963, -0.08333)],
             };
             let pts: Vec<Pt> = defaults.iter().enumerate().map(|(i, &(dy, dx))| (0.5 + a(2 * i + 1, dx), a(2 * i, dy))).collect();
-            let mut v = vec![poly(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])];
+            // Line callouts are outline-only in Excel: border variants
+            // draw the box border, accent variants only the accent bar,
+            // neither fills the box.
+            let mut v: Vec<Poly> = Vec::new();
+            if name.contains("border") || name.contains("Border") {
+                for (a, b) in [((0.0, 0.0), (1.0, 0.0)), ((1.0, 0.0), (1.0, 1.0)), ((1.0, 1.0), (0.0, 1.0)), ((0.0, 1.0), (0.0, 0.0))] {
+                    v.push(hairline(a, b));
+                }
+            }
             if name.starts_with("accent") {
-                v.push(hairline((0.0, 0.0), (0.0, 1.0)));
+                v.push(hairline((0.02, 0.0), (0.02, 1.0)));
             }
             for w in pts.windows(2) {
                 v.push(hairline(w[0], w[1]));
@@ -1153,7 +1207,7 @@ const SPEC_SITES: SpecSites = &[
         ],
     ),
     ("flowChartOffpageConnector", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
-    ("flowChartCard", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
+    ("flowChartPunchedCard", &[(0.5, 0.0, 270.0), (0.0, 0.5, 180.0), (0.5, 1.0, 90.0), (1.0, 0.5, 0.0)]),
     ("flowChartPunchedTape", &[(0.5, 0.1, 270.0), (0.0, 0.5, 180.0), (0.5, 0.9, 90.0), (1.0, 0.5, 0.0)]),
     (
         "flowChartSummingJunction",
@@ -1474,12 +1528,35 @@ pub fn triangulate(p: &[Pt]) -> Vec<[usize; 3]> {
             a.0 * b.1 - b.0 * a.1
         })
         .sum();
-    let mut idx: Vec<usize> = (0..n).collect();
+    let cross = |a: Pt, b: Pt, c: Pt| (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0);
+    // Drop duplicate and collinear vertices first: they stall ear
+    // clipping (a bent arrow triangulated from one start vertex and
+    // left a white wedge from another).
+    let mut idx: Vec<usize> = (0..n).filter(|&i| p[i] != p[(i + 1) % n]).collect();
+    if idx.len() < 3 {
+        return Vec::new();
+    }
+    let mut i = 0;
+    while idx.len() > 3 && i < idx.len() {
+        let m = idx.len();
+        let (a, b, c) = (p[idx[(i + m - 1) % m]], p[idx[i]], p[idx[(i + 1) % m]]);
+        if cross(a, b, c).abs() <= 1e-9 {
+            idx.remove(i);
+        } else {
+            i += 1;
+        }
+    }
     if area < 0.0 {
         idx.reverse();
     }
-    let cross = |a: Pt, b: Pt, c: Pt| (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0);
-    let in_tri = |q: Pt, a: Pt, b: Pt, c: Pt| cross(a, b, q) > 1e-9 && cross(b, c, q) > 1e-9 && cross(c, a, q) > 1e-9;
+    // Boundary counts as inside: an ear whose edge passes through
+    // another vertex (bentUpArrow's shaft corner) is not a valid ear.
+    // A vertex coincident with a corner (the duplicated bridge points
+    // of a hole) does not block.
+    let in_tri = |q: Pt, a: Pt, b: Pt, c: Pt| {
+        let coincident = |r: Pt| (q.0 - r.0).abs() < 1e-6 && (q.1 - r.1).abs() < 1e-6;
+        !coincident(a) && !coincident(b) && !coincident(c) && cross(a, b, q) >= -1e-9 && cross(b, c, q) >= -1e-9 && cross(c, a, q) >= -1e-9
+    };
     let mut out = Vec::new();
     let mut guard = 0;
     while idx.len() > 3 {
@@ -1509,14 +1586,49 @@ pub fn triangulate(p: &[Pt]) -> Vec<[usize; 3]> {
     }
     if idx.len() == 3 {
         out.push([idx[0], idx[1], idx[2]]);
+    } else if idx.len() > 3 {
+        // Ear clipping stalled (self-touching outline): fan the rest so
+        // the fill is approximate rather than missing a wedge.
+        for i in 1..idx.len() - 1 {
+            out.push([idx[0], idx[i], idx[i + 1]]);
+        }
     }
     out
 }
 
+/// Whether a subpath is a line-only sliver (an internal fold, leader or
+/// accent line drawn as a hairline polygon) rather than a filled region.
+/// Line subpaths must never act as even-odd holes: bridging one into its
+/// outline destroys the fill (ribbon, cube, callouts). Real holes (donut,
+/// frame, gear centre) are far larger; callout tips and math dots are
+/// compact, so a small area plus a thin bounding box separates the two.
+pub fn is_line_subpath(p: &[Pt]) -> bool {
+    if p.len() < 3 {
+        return true;
+    }
+    let area = (0..p.len()).map(|i| p[i].0 * p[(i + 1) % p.len()].1 - p[(i + 1) % p.len()].0 * p[i].1).sum::<f32>().abs() / 2.0;
+    if area >= 0.02 {
+        return false;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for q in p {
+        x0 = x0.min(q.0);
+        y0 = y0.min(q.1);
+        x1 = x1.max(q.0);
+        y1 = y1.max(q.1);
+    }
+    let (w, h) = (x1 - x0, y1 - y0);
+    w.min(h) < 0.02 || area < 0.1 * w * h
+}
+
 /// Triangulates subpaths with even-odd holes: a subpath inside another is a
 /// hole and is bridged into its outer polygon; disjoint subpaths fill alone.
-/// Returns (points, triangles) in the subpaths' coordinate space.
-pub fn triangulate_subpaths(subs: &[Poly]) -> (Vec<Pt>, Vec<[usize; 3]>) {
+/// Line-only subpaths ([`is_line_subpath`]) are excluded from the fill;
+/// painters stroke them separately. Returns (points, triangles) in the
+/// subpaths' coordinate space.
+pub fn triangulate_subpaths(all_subs: &[Poly]) -> (Vec<Pt>, Vec<[usize; 3]>) {
+    let fill_subs: Vec<Poly> = all_subs.iter().filter(|s| !is_line_subpath(s)).cloned().collect();
+    let subs = &fill_subs[..];
     let contains = |outer: &[Pt], q: Pt| {
         let mut inside = false;
         for i in 0..outer.len() {
@@ -1538,18 +1650,25 @@ pub fn triangulate_subpaths(subs: &[Poly]) -> (Vec<Pt>, Vec<[usize; 3]>) {
             continue;
         }
         // Depth: how many other subpaths contain this one. Even depth fills.
-        let depth = subs.iter().enumerate().filter(|(j, s)| *j != i && s.len() >= 3 && area(s) > area(&subs[i]) && contains(s, subs[i][0])).count();
+        let depth = subs
+            .iter()
+            .enumerate()
+            .filter(|(j, s)| *j != i && s.len() >= 3 && area(s) > area(&subs[i]) && subs[i].iter().all(|&q| contains(s, q)))
+            .count();
         if depth % 2 == 1 {
             continue; // a hole: handled with its outer
         }
         used[i] = true;
         let mut merged: Poly = subs[i].clone();
         for j in 0..subs.len() {
-            if j == i || used[j] || subs[j].len() < 3 || !contains(&subs[i], subs[j][0]) {
+            if j == i || used[j] || subs[j].len() < 3 || !subs[j].iter().all(|&q| contains(&subs[i], q)) {
                 continue;
             }
-            let inner_depth =
-                subs.iter().enumerate().filter(|(k, s)| *k != j && s.len() >= 3 && area(s) > area(&subs[j]) && contains(s, subs[j][0])).count();
+            let inner_depth = subs
+                .iter()
+                .enumerate()
+                .filter(|(k, s)| *k != j && s.len() >= 3 && area(s) > area(&subs[j]) && subs[j].iter().all(|&q| contains(s, q)))
+                .count();
             if inner_depth % 2 == 0 {
                 continue; // an island inside a hole fills on its own pass
             }
@@ -1581,10 +1700,11 @@ pub fn triangulate_subpaths(subs: &[Poly]) -> (Vec<Pt>, Vec<[usize; 3]>) {
     (pts, tris)
 }
 
-/// Point-in-subpaths (even-odd), for hit-testing a preset shape.
+/// Point-in-subpaths (even-odd over the filled subpaths), for hit-testing
+/// a preset shape.
 pub fn subpaths_contain(subs: &[Poly], q: Pt) -> bool {
     let mut inside = false;
-    for s in subs {
+    for s in subs.iter().filter(|s| !is_line_subpath(s)) {
         for i in 0..s.len() {
             let (a, b) = (s[i], s[(i + 1) % s.len()]);
             if (a.1 > q.1) != (b.1 > q.1) && q.0 < (b.0 - a.0) * (q.1 - a.1) / (b.1 - a.1) + a.0 {
@@ -1910,7 +2030,10 @@ fn facing_crank(s: Pt, e: Pt, sd: Pt, ed: Pt, bend: Option<f32>, bounds: &[Optio
     let m2 = (e.0 + ed.0 * (gap - along), e.1 + ed.1 * (gap - along));
     let route = simplify_route(vec![s, m1, m2, e]);
     let crosses = route.windows(2).any(|w| bounds.iter().flatten().any(|bx| segment_crosses_box(w[0], w[1], *bx)));
-    (!crosses).then_some(route)
+    // A crank that would leave the sheet (shape against the top/left
+    // edge) falls through to the clamped search instead.
+    let on_sheet = route.iter().all(|q| q.0 >= 0.0 && q.1 >= 0.0);
+    (!crosses && on_sheet).then_some(route)
 }
 
 /// Automatic elbow route: leaves the start along `sd` and enters the end
@@ -1919,8 +2042,11 @@ fn facing_crank(s: Pt, e: Pt, sd: Pt, ed: Pt, bend: Option<f32>, bounds: &[Optio
 /// them exists. `bounds` are the glued shapes' boxes (start, end).
 fn auto_elbow(s: Pt, e: Pt, sd: Pt, ed: Pt, bend: Option<f32>, bounds: &[Option<(f32, f32, f32, f32)>; 2]) -> Vec<Pt> {
     let stub = CONNECTOR_STUB;
-    let s1 = if sd == (0.0, 0.0) { s } else { (s.0 + sd.0 * stub, s.1 + sd.1 * stub) };
-    let e1 = if ed == (0.0, 0.0) { e } else { (e.0 + ed.0 * stub, e.1 + ed.1 * stub) };
+    // Stub tips clamp to the sheet: a shape against the top/left edge
+    // must not push its connector route off the worksheet.
+    let on_sheet = |q: Pt| (q.0.max(0.0), q.1.max(0.0));
+    let s1 = if sd == (0.0, 0.0) { s } else { on_sheet((s.0 + sd.0 * stub, s.1 + sd.1 * stub)) };
+    let e1 = if ed == (0.0, 0.0) { e } else { on_sheet((e.0 + ed.0 * stub, e.1 + ed.1 * stub)) };
     if let Some(route) = facing_crank(s, e, sd, ed, bend, bounds) {
         return route;
     }
@@ -1936,7 +2062,7 @@ fn auto_elbow(s: Pt, e: Pt, sd: Pt, ed: Pt, bend: Option<f32>, bounds: &[Option<
     xs.push(s1.0 + (e1.0 - s1.0) * f);
     ys.push(s1.1 + (e1.1 - s1.1) * f);
     let clean = |v: &mut Vec<f32>| {
-        v.retain(|x| x.is_finite());
+        v.retain(|x| x.is_finite() && *x >= 0.0);
         v.sort_by(|a, b| a.total_cmp(b));
         v.dedup_by(|a, b| (*a - *b).abs() < 0.01);
     };
@@ -2096,13 +2222,14 @@ fn auto_elbow(s: Pt, e: Pt, sd: Pt, ed: Pt, bend: Option<f32>, bounds: &[Option<
 /// waypoint would otherwise pull the line sideways out of the shape).
 fn manual_elbow(s: Pt, e: Pt, sd: Pt, ed: Pt, waypoints: &[Pt]) -> Vec<Pt> {
     let stub = CONNECTOR_STUB;
+    let on_sheet = |q: Pt| (q.0.max(0.0), q.1.max(0.0));
     let mut raw = vec![s];
     if sd != (0.0, 0.0) {
-        raw.push((s.0 + sd.0 * stub, s.1 + sd.1 * stub));
+        raw.push(on_sheet((s.0 + sd.0 * stub, s.1 + sd.1 * stub)));
     }
-    raw.extend(waypoints.iter().copied());
+    raw.extend(waypoints.iter().map(|&q| on_sheet(q)));
     if ed != (0.0, 0.0) {
-        raw.push((e.0 + ed.0 * stub, e.1 + ed.1 * stub));
+        raw.push(on_sheet((e.0 + ed.0 * stub, e.1 + ed.1 * stub)));
     }
     raw.push(e);
     let mut pts: Vec<Pt> = Vec::new();
@@ -2129,6 +2256,11 @@ fn adapted_route_valid(pts: &[Pt], old_dirs: &[Pt], sd: Pt, ed: Pt, boxes: &[(f3
     // Validate: orthogonal, no segment inverted against its old direction,
     // perpendicular exit/entry, no crossing a connected shape, and no
     // self-intersection between non-adjacent segments.
+    // A route pushed off the sheet by a shape move is invalid: the
+    // caller re-routes on the clamped candidate grid instead.
+    if pts.iter().any(|q| q.0 < -eps || q.1 < -eps) {
+        return false;
+    }
     for (i, w) in pts.windows(2).enumerate() {
         let (a, b) = (w[0], w[1]);
         let len = (a.0 - b.0).abs() + (a.1 - b.1).abs();
@@ -2350,7 +2482,9 @@ pub fn connector_skeleton(spec: RouteSpec<'_>) -> Vec<Pt> {
     }
     let sd = cardinal_dir(sd, s, e);
     let ed = cardinal_dir(ed, e, s);
-    if waypoints.is_empty() { auto_elbow(s, e, sd, ed, bend, &bounds) } else { manual_elbow(s, e, sd, ed, waypoints) }
+    let route = if waypoints.is_empty() { auto_elbow(s, e, sd, ed, bend, &bounds) } else { manual_elbow(s, e, sd, ed, waypoints) };
+    // Belt and braces: no interior point leaves the sheet.
+    simplify_route(route.into_iter().map(|q| (q.0.max(0.0), q.1.max(0.0))).collect())
 }
 
 /// A curved connector's sampled curve: its elbow skeleton smoothed as
@@ -2434,7 +2568,9 @@ mod tests {
                 p.name
             );
             let (pts, tris) = triangulate_subpaths(&subs);
-            assert!(!tris.is_empty(), "no triangles for {}", p.name);
+            // Line callouts are outline-only: no fill triangles.
+            let line_only = p.name.starts_with("borderCallout") || p.name.starts_with("accent");
+            assert!(line_only || !tris.is_empty(), "no triangles for {}", p.name);
             assert!(tris.iter().all(|t| t.iter().all(|&i| i < pts.len())), "{}", p.name);
         }
     }
@@ -2733,6 +2869,206 @@ mod tests {
     }
 
     #[test]
+    fn catalog_names_are_valid_st_shape_types() {
+        // ECMA-376 ST_ShapeType enumeration (187 values). A catalog name
+        // outside it (flowChartCard for flowChartPunchedCard) makes Excel
+        // repair the drawing.
+        const ST: &[&str] = &[
+            "line",
+            "lineInv",
+            "triangle",
+            "rtTriangle",
+            "rect",
+            "diamond",
+            "parallelogram",
+            "trapezoid",
+            "nonIsoscelesTrapezoid",
+            "pentagon",
+            "hexagon",
+            "heptagon",
+            "octagon",
+            "decagon",
+            "dodecagon",
+            "star4",
+            "star5",
+            "star6",
+            "star7",
+            "star8",
+            "star10",
+            "star12",
+            "star16",
+            "star24",
+            "star32",
+            "roundRect",
+            "round1Rect",
+            "round2SameRect",
+            "round2DiagRect",
+            "snipRoundRect",
+            "snip1Rect",
+            "snip2SameRect",
+            "snip2DiagRect",
+            "plaque",
+            "ellipse",
+            "teardrop",
+            "homePlate",
+            "chevron",
+            "pieWedge",
+            "pie",
+            "blockArc",
+            "donut",
+            "noSmoking",
+            "rightArrow",
+            "leftArrow",
+            "upArrow",
+            "downArrow",
+            "stripedRightArrow",
+            "notchedRightArrow",
+            "bentUpArrow",
+            "leftRightArrow",
+            "upDownArrow",
+            "leftUpArrow",
+            "leftRightUpArrow",
+            "quadArrow",
+            "leftArrowCallout",
+            "rightArrowCallout",
+            "upArrowCallout",
+            "downArrowCallout",
+            "leftRightArrowCallout",
+            "upDownArrowCallout",
+            "quadArrowCallout",
+            "bentArrow",
+            "uturnArrow",
+            "circularArrow",
+            "leftCircularArrow",
+            "leftRightCircularArrow",
+            "curvedRightArrow",
+            "curvedLeftArrow",
+            "curvedUpArrow",
+            "curvedDownArrow",
+            "swooshArrow",
+            "cube",
+            "can",
+            "lightningBolt",
+            "heart",
+            "sun",
+            "moon",
+            "smileyFace",
+            "irregularSeal1",
+            "irregularSeal2",
+            "foldedCorner",
+            "bevel",
+            "frame",
+            "halfFrame",
+            "corner",
+            "diagStripe",
+            "chord",
+            "arc",
+            "leftBracket",
+            "rightBracket",
+            "leftBrace",
+            "rightBrace",
+            "bracketPair",
+            "bracePair",
+            "straightConnector1",
+            "bentConnector2",
+            "bentConnector3",
+            "bentConnector4",
+            "bentConnector5",
+            "curvedConnector2",
+            "curvedConnector3",
+            "curvedConnector4",
+            "curvedConnector5",
+            "callout1",
+            "callout2",
+            "callout3",
+            "accentCallout1",
+            "accentCallout2",
+            "accentCallout3",
+            "borderCallout1",
+            "borderCallout2",
+            "borderCallout3",
+            "accentBorderCallout1",
+            "accentBorderCallout2",
+            "accentBorderCallout3",
+            "wedgeRectCallout",
+            "wedgeRoundRectCallout",
+            "wedgeEllipseCallout",
+            "cloudCallout",
+            "cloud",
+            "ribbon",
+            "ribbon2",
+            "ellipseRibbon",
+            "ellipseRibbon2",
+            "leftRightRibbon",
+            "verticalScroll",
+            "horizontalScroll",
+            "wave",
+            "doubleWave",
+            "plus",
+            "flowChartProcess",
+            "flowChartDecision",
+            "flowChartInputOutput",
+            "flowChartPredefinedProcess",
+            "flowChartInternalStorage",
+            "flowChartDocument",
+            "flowChartMultidocument",
+            "flowChartTerminator",
+            "flowChartPreparation",
+            "flowChartManualInput",
+            "flowChartManualOperation",
+            "flowChartConnector",
+            "flowChartPunchedCard",
+            "flowChartPunchedTape",
+            "flowChartSummingJunction",
+            "flowChartOr",
+            "flowChartCollate",
+            "flowChartSort",
+            "flowChartExtract",
+            "flowChartMerge",
+            "flowChartOfflineStorage",
+            "flowChartOnlineStorage",
+            "flowChartMagneticTape",
+            "flowChartMagneticDisk",
+            "flowChartMagneticDrum",
+            "flowChartDisplay",
+            "flowChartDelay",
+            "flowChartAlternateProcess",
+            "flowChartOffpageConnector",
+            "actionButtonBlank",
+            "actionButtonHome",
+            "actionButtonHelp",
+            "actionButtonInformation",
+            "actionButtonForwardNext",
+            "actionButtonBackPrevious",
+            "actionButtonEnd",
+            "actionButtonBeginning",
+            "actionButtonReturn",
+            "actionButtonDocument",
+            "actionButtonSound",
+            "actionButtonMovie",
+            "gear6",
+            "gear9",
+            "funnel",
+            "mathPlus",
+            "mathMinus",
+            "mathMultiply",
+            "mathDivide",
+            "mathEqual",
+            "mathNotEqual",
+            "cornerTabs",
+            "squareTabs",
+            "plaqueTabs",
+            "chartX",
+            "chartStar",
+            "chartPlus",
+        ];
+        assert_eq!(PRESETS.len(), 129);
+        for p in PRESETS {
+            assert!(ST.contains(&p.name), "invalid ST_ShapeType: {}", p.name);
+        }
+    }
+
+    #[test]
     fn ribbon_and_callout_geometry_have_internal_lines() {
         // Ribbon carries fold lines beyond the outline; the wedge
         // callout body fills the box with the tip outside it.
@@ -2856,6 +3192,72 @@ mod tests {
             bounds: [None, None],
         });
         assert_eq!(r, vec![(0.0, 0.0), (100.0, 50.0)]);
+    }
+
+    #[test]
+    fn fill_coverage_matches_even_odd_for_every_preset() {
+        // Triangulated fill area vs sampled even-odd area. Overlapping
+        // filled subpaths (multidocument stack, mathNotEqual slash)
+        // double-fill in the same colour, so their triangle area is
+        // legitimately larger; everything else must match, which is
+        // what catches line subpaths acting as holes (ribbon, cube,
+        // callouts) and self-intersecting outlines (cloud, arrows).
+        let area = |p: &[Pt]| (0..p.len()).map(|i| p[i].0 * p[(i + 1) % p.len()].1 - p[(i + 1) % p.len()].0 * p[i].1).sum::<f32>().abs() / 2.0;
+        for p in PRESETS {
+            let subs = preset_subpaths(p.name, &[]).unwrap();
+            let (pts, tris) = triangulate_subpaths(&subs);
+            let tri_area: f32 = tris.iter().map(|t| area(&[pts[t[0]], pts[t[1]], pts[t[2]]])).sum();
+            let n = 120;
+            let mut inside = 0;
+            for i in 0..n {
+                for j in 0..n {
+                    if subpaths_contain(&subs, ((i as f32 + 0.5) / n as f32, (j as f32 + 0.5) / n as f32)) {
+                        inside += 1;
+                    }
+                }
+            }
+            let sampled = inside as f32 / (n * n) as f32;
+            let overlap_ok = matches!(p.name, "flowChartMultidocument" | "mathNotEqual");
+            assert!(tri_area >= sampled - 0.04, "{} fill missing: tri {tri_area:.3} sampled {sampled:.3}", p.name);
+            assert!(overlap_ok || tri_area <= sampled + 0.04, "{} fill spills: tri {tri_area:.3} sampled {sampled:.3}", p.name);
+        }
+        // The shapes Toyohide saw inverted fill their centres.
+        for name in ["ribbon", "ribbon2", "cube", "bevel", "cloud"] {
+            let subs = preset_subpaths(name, &[]).unwrap();
+            assert!(subpaths_contain(&subs, (0.5, 0.5)), "{name} centre not filled");
+        }
+        // Line callouts are outline-only: centre is not filled.
+        for name in ["borderCallout1", "accentCallout2", "accentBorderCallout3"] {
+            let subs = preset_subpaths(name, &[]).unwrap();
+            assert!(!subpaths_contain(&subs, (0.5, 0.5)), "{name} centre filled");
+        }
+    }
+
+    #[test]
+    fn route_stays_on_sheet_at_top_and_left_edges() {
+        // Hexagon against the top edge, connector leaving its top site
+        // for a shape below: no route point above the sheet.
+        let a = (200.0, 0.0, 140.0, 80.0);
+        let b = (60.0, 300.0, 140.0, 80.0);
+        for kind in [ConnectorKind::Elbow, ConnectorKind::Curved] {
+            let r = connector_route_full(RouteSpec {
+                kind,
+                s: (270.0, 0.0),
+                e: (130.0, 300.0),
+                sd: (0.0, -1.0),
+                ed: (0.0, -1.0),
+                bend: None,
+                waypoints: &[],
+                bounds: [Some(a), Some(b)],
+            });
+            assert!(r.iter().all(|q| q.0 >= 0.0 && q.1 >= 0.0), "{kind:?} route off sheet: {r:?}");
+        }
+        // Adapted route pushed above the sheet is rejected, not squashed.
+        let prev = vec![(270.0, 40.0), (270.0, 10.0), (130.0, 10.0), (130.0, 300.0)];
+        let adapted = adapt_elbow_route(&prev, (270.0, 0.0), (130.0, 300.0), (0.0, -1.0), (0.0, -1.0), &[Some(a), Some(b)], false);
+        if let Some(r) = adapted {
+            assert!(r.iter().all(|q| q.0 >= 0.0 && q.1 >= 0.0), "adapted off sheet: {r:?}");
+        }
     }
 
     #[test]

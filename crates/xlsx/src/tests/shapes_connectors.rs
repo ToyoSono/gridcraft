@@ -284,7 +284,7 @@ fn vertical_elbow_writes_quarter_turn() {
 
 /// Glue-faithful export (policy A): a hexagon vertex site and a curved
 /// connector keep their site indices, a funnel (no sites) gets no glue
-/// written, and a one-bend elbow is bentConnector2 with adj1.
+/// written, and a one-bend elbow is bentConnector3 with adj1 (Excel repairs Connector2).
 #[test]
 fn hexagon_vertex_curved_and_funnel_glue_export() {
     let mut wb = Workbook::new();
@@ -389,7 +389,7 @@ fn hexagon_spec_idx_written_and_out_of_range_idx_omitted() {
 }
 
 #[test]
-fn one_bend_elbow_writes_bent_connector2_with_adj() {
+fn one_bend_elbow_writes_bent_connector3_with_adj() {
     let mut wb = Workbook::new();
     let sh = std::sync::Arc::make_mut(&mut wb.sheets[0]);
     sh.shapes.push(shape(5, "rect", "C2", "Upper"));
@@ -411,7 +411,8 @@ fn one_bend_elbow_writes_bent_connector2_with_adj() {
 
     let bytes = write_xlsx(&wb).unwrap();
     let drawing = drawing_xml(&bytes);
-    assert!(drawing.contains("bentConnector2"), "{drawing}");
+    assert!(drawing.contains("bentConnector3"), "{drawing}");
+    assert!(!drawing.contains("bentConnector2"), "{drawing}");
     assert!(drawing.contains("name=\"adj1\" fmla=\"val 100000\""), "{drawing}");
 
     let (wb2, _) = read_xlsx(&bytes).unwrap();
@@ -420,4 +421,37 @@ fn one_bend_elbow_writes_bent_connector2_with_adj() {
     let (p1, p2) = sh.connector_endpoints(conn).unwrap();
     assert_eq!(p1, sh.site_pos(5, 3).unwrap());
     assert_eq!(p2, sh.site_pos(6, 0).unwrap());
+}
+
+/// Toyohide's figure (2027-01-01): a connector reattached to a shape
+/// created after it precedes its glue target in model order. Excel
+/// repairs such a drawing (dropping the connector and everything
+/// after it), so the writer must emit the target before the connector.
+#[test]
+fn connector_glue_target_written_before_connector() {
+    let mut wb = Workbook::new();
+    let sh = std::sync::Arc::make_mut(&mut wb.sheets[0]);
+    sh.shapes.push(shape(1, "hexagon", "B7", ""));
+    let mut conn = shape(3, "", "B4", "");
+    conn.kind = ShapeKind::Connector;
+    conn.format.connector = Some(Connector {
+        kind: ConnectorKind::Elbow,
+        start: Some(Glue { id: 1, idx: 3 }),
+        end: Some(Glue { id: 6, idx: 4 }),
+        head_end: ArrowHead::Arrow,
+        ..Default::default()
+    });
+    sh.shapes.push(conn);
+    sh.shapes.push(shape(6, "parallelogram", "E12", ""));
+    sh.sync_connectors();
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let drawing = drawing_xml(&bytes);
+    let target = drawing.find("parallelogram").expect("target written");
+    let glue = drawing.find("<a:endCxn id=\"7\" idx=\"4\"/>").expect("glue written");
+    assert!(target < glue, "glue target precedes connector: {drawing}");
+
+    let (wb2, _) = read_xlsx(&bytes).unwrap();
+    let conn = wb2.sheets[0].shapes.iter().find(|s| s.is_connector()).expect("connector read back");
+    assert_eq!(conn.format.connector.as_ref().unwrap().end, Some(Glue { id: 6, idx: 4 }));
 }
