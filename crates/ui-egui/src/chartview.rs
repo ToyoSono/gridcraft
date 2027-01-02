@@ -1013,7 +1013,11 @@ pub fn hit(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(ObjRef, Re
             match gridcraft_engine::model::preset::preset_subpaths_aspect(&s.format.preset, &s.format.adj, r.width() / r.height().max(0.01)) {
                 Some(subs) if r.width() > 0.0 && r.height() > 0.0 => {
                     let u = ((q.x - r.left()) / r.width(), (q.y - r.top()) / r.height());
-                    gridcraft_engine::model::preset::subpaths_contain(&subs, u) || r.expand(3.0).contains(q) && !s.text.is_empty()
+                    // Callouts hit on their whole box: line callouts
+                    // are outline-only (no fill to contain the point),
+                    // and Excel selects any callout by its body box.
+                    gridcraft_engine::model::preset::subpaths_contain(&subs, u)
+                        || r.expand(3.0).contains(q) && (!s.text.is_empty() || s.format.preset.contains("Callout"))
                 }
                 _ => r.expand(3.0).contains(q),
             }

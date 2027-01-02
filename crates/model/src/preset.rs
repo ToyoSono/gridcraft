@@ -413,15 +413,15 @@ fn curved_arrow_subpaths(name: &str, adj: &[f64], aspect: f32) -> Vec<Poly> {
     let ah = adj_at(adj, 2, 0.25).clamp(0.01, 0.49);
     // Outer ellipse touches the left and top edges; its centre sits a
     // quarter of adj1 above the middle (left site y = 0.4375). The
-    // drawn band is three quarters of adj1 thick, as Excel draws it
-    // (a full adj1 band reads as a fat crescent).
+    // drawn band is just over half of adj1 thick, as Excel draws it
+    // (a fuller band reads as a fat open C, especially wide).
     let cy = 0.5 - th * sy / 4.0;
     let (orx, ory) = (0.5, cy);
-    let (irx, iry) = ((orx - 0.75 * th * sx).max(0.01), (ory - 0.75 * th * sy).max(0.01));
+    let (irx, iry) = ((orx - 0.55 * th * sx).max(0.01), (ory - 0.55 * th * sy).max(0.01));
     let tip = (1.0, 0.99008 - aw * sy / 2.0);
     let base_x = 1.0 - ah * sx;
     let (base_t, base_b) = ((base_x, tip.1 - aw * sy / 2.0), (base_x, tip.1 + aw * sy / 2.0));
-    let (a_tail, a_head) = (-50.0_f32.to_radians(), 70.0_f32.to_radians());
+    let (a_tail, a_head) = (-72.0_f32.to_radians(), 70.0_f32.to_radians());
     let mut p = arc(0.5, cy, orx, ory, a_tail, a_head - std::f32::consts::TAU, 56);
     p.extend([base_b, tip, base_t]);
     p = join(p, arc(0.5, cy, irx, iry, a_head - std::f32::consts::TAU, a_tail, 44));
@@ -467,9 +467,11 @@ fn circular_arrow_subpaths(name: &str, aspect: f32) -> Vec<Poly> {
 /// (0, 1) to a head at the upper right, tip (1, 0.2), head corners
 /// (0.82, 0) and (0.88, 0.5), where the sites sit.
 fn swoosh_arrow_subpaths() -> Vec<Poly> {
-    let mut p = cubic((0.0, 1.0), (0.35, 0.98), (0.68, 0.72), (0.87558, 0.5), 24);
-    p.extend([(1.0, 0.2), (0.81925, 0.0)]);
-    p = join(p, cubic((0.81925, 0.0), (0.55, 0.12), (0.22, 0.50), (0.0, 0.85), 24));
+    // Thin sweeping band: the upper edge stays close to the lower
+    // edge, tapering to the tail point at the bottom left.
+    let mut p = cubic((0.0, 1.0), (0.38, 0.88), (0.70, 0.62), (0.87558, 0.5), 24);
+    p.extend([(1.0, 0.2), (0.81925, 0.0), (0.72, 0.30)]);
+    p = join(p, cubic((0.72, 0.30), (0.45, 0.55), (0.20, 0.82), (0.0, 1.0), 24));
     vec![p]
 }
 
@@ -650,9 +652,11 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             one(p)
         }
         "blockArc" => {
+            // Default sweep is the upper half annulus (sites at the
+            // left/right middles, inner radius 0.5 - adj1).
             let t = a(0, 0.25).clamp(0.02, 0.49);
-            let mut p = arc(0.5, 0.5, 0.5, 0.5, -std::f32::consts::FRAC_PI_2, std::f32::consts::PI * 0.75, 40);
-            p = join(p, arc(0.5, 0.5, 0.5 - t, 0.5 - t, std::f32::consts::PI * 0.75, -std::f32::consts::FRAC_PI_2, 40));
+            let mut p = arc(0.5, 0.5, 0.5, 0.5, std::f32::consts::PI, std::f32::consts::TAU, 40);
+            p = join(p, arc(0.5, 0.5, 0.5 - t, 0.5 - t, 0.0, -std::f32::consts::PI, 40));
             one(p)
         }
         "chord" => {
@@ -1003,7 +1007,17 @@ fn callout_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             let tip = (0.5 + a(0, -0.20833), 0.5 + a(1, 0.625));
             // Wedge base on the body edge facing the tip.
             let (dx, dy) = (tip.0 - 0.5, tip.1 - 0.5);
-            let base = if dy.abs() >= dx.abs() {
+            let base = if name == "wedgeEllipseCallout" {
+                // Base points on the ellipse itself, so the wedge
+                // overlaps the body instead of hanging below it.
+                let cx = tip.0.clamp(0.2, 0.8);
+                let on = |x: f32| {
+                    let d = ((x - 0.5) / 0.5).clamp(-1.0, 1.0);
+                    let y = 0.5 + 0.5 * (1.0 - d * d).sqrt() * if dy >= 0.0 { 1.0 } else { -1.0 };
+                    (x, y)
+                };
+                (on(cx - 0.10), on(cx + 0.10))
+            } else if dy.abs() >= dx.abs() {
                 let y = if dy >= 0.0 { 1.0 } else { 0.0 };
                 let cx = tip.0.clamp(0.17, 0.83);
                 ((cx - 0.17, y), (cx + 0.17, y))
@@ -3204,6 +3218,18 @@ mod tests {
         assert!(subpaths_contain(&wedge, (0.5, 0.5)));
         let cloud = preset_subpaths("cloudCallout", &[]).unwrap();
         assert!(cloud.len() >= 4, "cloud plus bubbles: {}", cloud.len());
+        // Oval callout wedge base sits on the ellipse, not below it.
+        let oval = preset_subpaths("wedgeEllipseCallout", &[]).unwrap();
+        let tip_tri = &oval[1];
+        assert!(tip_tri[0].1 < 1.0 && tip_tri[1].1 < 1.0, "wedge base on ellipse: {tip_tri:?}");
+        assert!(tip_tri[2].1 > 1.0, "tip below box");
+        // Block arc is the upper half annulus; swoosh is a thin band.
+        let ba = preset_subpaths("blockArc", &[]).unwrap();
+        assert!(subpaths_contain(&ba, (0.5, 0.12)) && !subpaths_contain(&ba, (0.5, 0.88)), "blockArc top only");
+        assert!(!subpaths_contain(&ba, (0.5, 0.5)), "blockArc hollow centre");
+        let sw = preset_subpaths("swooshArrow", &[]).unwrap();
+        assert!(!subpaths_contain(&sw, (0.35, 0.45)), "swoosh band thin above");
+        assert!(subpaths_contain(&sw, (0.55, 0.62)), "swoosh band body");
     }
 
     #[test]

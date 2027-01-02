@@ -1274,12 +1274,25 @@ fn write_plain_shape(s: &mut String, sheet: &Sheet, sh: &Shape, id: u64, name: u
             xfrm_rot(&sh.anchor, "a:xfrm", sh.rotation)
         );
     }
-    if sh.format.connector.is_some() {
+    // Line callouts are outline-only: noFill + line, or Excel fills
+    // the box solid and the leader disappears into it. An explicit
+    // no_fill likewise wins over the stored fill colour.
+    let line_callout = matches!(
+        prst,
+        "borderCallout1"
+            | "borderCallout2"
+            | "borderCallout3"
+            | "accentCallout1"
+            | "accentCallout2"
+            | "accentCallout3"
+            | "accentBorderCallout1"
+            | "accentBorderCallout2"
+            | "accentBorderCallout3"
+    );
+    if sh.format.connector.is_some() || line_callout || sh.format.no_fill {
         s.push_str("<a:noFill/>");
     } else if let Some(c) = srgb(&sh.fill, theme) {
         let _ = write!(s, "<a:solidFill>{c}</a:solidFill>");
-    } else if sh.format.no_fill {
-        s.push_str("<a:noFill/>");
     }
     write_shape_line(s, sh, theme);
     s.push_str("</xdr:spPr>");
