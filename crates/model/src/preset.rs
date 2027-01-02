@@ -712,9 +712,12 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
         "can" => Some(can_subpaths(adj, 1.0, 0.25)),
         "flowChartMagneticDrum" => Some(drum_subpaths(adj, 1.0)),
         "arc" => {
+            // Default angles (adj1 270deg, adj2 0) leave the upper-right
+            // quadrant open: band from the right middle clockwise through
+            // bottom and left to the top middle (sites there and centre).
             let t = 0.25;
-            let mut p = arc(0.5, 0.5, 0.5, 0.5, -std::f32::consts::FRAC_PI_2, std::f32::consts::PI, 36);
-            p = join(p, arc(0.5, 0.5, 0.5 - t, 0.5 - t, std::f32::consts::PI, -std::f32::consts::FRAC_PI_2, 36));
+            let mut p = arc(0.5, 0.5, 0.5, 0.5, 0.0, std::f32::consts::PI * 1.5, 36);
+            p = join(p, arc(0.5, 0.5, 0.5 - t, 0.5 - t, std::f32::consts::PI * 1.5, 0.0, 36));
             one(p)
         }
         "blockArc" => {
@@ -726,13 +729,20 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             one(p)
         }
         "chord" => {
-            let mut p = arc(0.5, 0.5, 0.5, 0.5, -0.6, std::f32::consts::PI + 0.6, 40);
+            // Default angles (adj1 45deg, adj2 270deg): arc from the
+            // lower-right diagonal clockwise through bottom/left to the
+            // top, closed by the straight chord (sites at both ends and
+            // the chord midpoint).
+            let mut p = arc(0.5, 0.5, 0.5, 0.5, std::f32::consts::FRAC_PI_4, std::f32::consts::PI * 1.5, 40);
             p.push(p[0]);
             one(p)
         }
         "pie" => {
+            // Default angles (adj1 0, adj2 270deg): sector from the right
+            // middle clockwise through bottom/left to the top middle, so
+            // the upper-right quadrant is the missing slice.
             let mut p = vec![(0.5, 0.5)];
-            p.extend(arc(0.5, 0.5, 0.5, 0.5, -std::f32::consts::FRAC_PI_2, std::f32::consts::PI * 0.75, 40));
+            p.extend(arc(0.5, 0.5, 0.5, 0.5, 0.0, std::f32::consts::PI * 1.5, 40));
             one(p)
         }
         "teardrop" => {
