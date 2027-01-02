@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use craft_xlsx::{Anchor as CraftAnchor, Drawing as CraftDrawing, Item as CraftItem, Marker as CraftMarker, Placement as CraftPlacement};
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS};
 use gridcraft_model::{
-    Anchor, AnchorMode, ArrowHead, Color, Connector, ConnectorKind, Glue, Image, Shape, ShapeFormat, ShapeKind, ShapeTextAlign, ShapeTextAnchor,
-    Sheet, Theme,
+    Anchor, AnchorMode, ArrowHead, Color, Connector, ConnectorKind, Glue, Image, ObjKind, ObjRef, ObjectGroup, Shape, ShapeFormat, ShapeKind,
+    ShapeTextAlign, ShapeTextAnchor, Sheet, Theme,
 };
 
 use crate::IoError;
@@ -39,10 +39,18 @@ fn emu_to_px(v: i64) -> f32 {
 /// generates (`Shape 3`, `Picture 3`) are the default, not a name the user chose, so
 /// they read back as empty and the object keeps its default name.
 fn custom_name(name: Option<&str>) -> String {
+    generated_custom_name(name, &["Shape ", "Picture "])
+}
+
+/// A group's saved name as a custom name: `Group {n}` is the default.
+fn custom_group_name(name: Option<&str>) -> String {
+    generated_custom_name(name, &["Group "])
+}
+
+fn generated_custom_name(name: Option<&str>, prefixes: &[&str]) -> String {
     let name = name.unwrap_or("").trim();
-    let generated = ["Shape ", "Picture "]
-        .iter()
-        .any(|prefix| name.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())));
+    let generated =
+        prefixes.iter().any(|prefix| name.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())));
     if generated { String::new() } else { name.to_string() }
 }
 
@@ -165,6 +173,227 @@ fn saved_object_id(obj: &El, nv: &str) -> Option<u64> {
     obj.path(&[nv, "cNvPr"]).and_then(|c| c.attr("id")).and_then(|v| v.trim().parse().ok())
 }
 
+/// The objects an `mc:AlternateContent` holds: its choice when that is a
+/// chart frame, a group, or an equation text box (the forms whose choice
+/// carries what the fallback cannot), else its fallback. Any other
+/// element holds itself.
+fn alternate_objects(obj: &El) -> Vec<&El> {
+    if obj.name != "AlternateContent" {
+        return vec![obj];
+    }
+    obj.child("Choice")
+        .filter(|c| {
+            c.child("graphicFrame").is_some()
+                || c.child("grpSp").is_some()
+                || c.child("sp").and_then(|sp| sp.child("txBody")).and_then(crate::omml::equation_source).is_some()
+        })
+        .or_else(|| obj.child("Fallback"))
+        .map(|c| c.children.iter().collect())
+        .unwrap_or_default()
+}
+
+/// An object's transform box (`a:off`/`a:ext`, in pixels) in its parent
+/// coordinate space: the sheet for a top-level object, the group's child
+/// space for a group member. `None` when it carries no transform.
+fn object_xfrm_box(obj: &El) -> Option<(f32, f32, f32, f32)> {
+    let xfrm = match obj.name.as_str() {
+        "graphicFrame" => obj.child("xfrm"),
+        "grpSp" => obj.path(&["grpSpPr", "xfrm"]),
+        "AlternateContent" => return alternate_objects(obj).first().and_then(|o| object_xfrm_box(o)),
+        _ => obj.path(&["spPr", "xfrm"]),
+    }?;
+    let off = xfrm.child("off")?;
+    let ext = xfrm.child("ext")?;
+    Some((emu_px(off.attr_i64("x")), emu_px(off.attr_i64("y")), emu_px(ext.attr_i64("cx")).max(0.0), emu_px(ext.attr_i64("cy")).max(0.0)))
+}
+
+/// Whether a connector's transform is quarter-turned (`rot` 90/270): its
+/// `a:off`/`a:ext` then name the unrotated frame, while the anchor a
+/// connector is read with is the placed (endpoint-to-endpoint) frame,
+/// the same box with its sides swapped around the centre.
+fn connector_quarter_turn(obj: &El) -> bool {
+    let is_cxn = obj.name == "cxnSp" || obj.path(&["spPr", "prstGeom"]).and_then(|g| g.attr("prst")).is_some_and(|p| p.contains("Connector"));
+    is_cxn
+        && obj.path(&["spPr", "xfrm"]).and_then(|x| x.attr("rot")).and_then(|r| r.parse::<f64>().ok()).is_some_and(|r| {
+            let d = (r / 60000.0).rem_euclid(360.0);
+            (d - 90.0).abs() < 1.0 || (d - 270.0).abs() < 1.0
+        })
+}
+
+/// Reads one drawing part's objects into a sheet, groups included:
+/// members land in the sheet's own lists at absolute sheet positions and
+/// the group records them. `saved_ids` collects every shape's saved
+/// `cNvPr` id beside the id it was given, grouped shapes included, so
+/// connector glue can be remapped once the whole part is read.
+struct DrawingReader<'a, 'cx> {
+    cx: &'a mut Ctx<'cx>,
+    rels: &'a [crate::package::Rel],
+    part: &'a str,
+    /// The top-level anchor being read, for warnings.
+    n: usize,
+    saved_ids: Vec<(u64, u32)>,
+}
+
+impl DrawingReader<'_, '_> {
+    fn read_object(&mut self, sheet: &mut Sheet, obj: &El, anchor: Anchor, depth: usize) -> Result<Option<ObjRef>, IoError> {
+        match obj.name.as_str() {
+            "pic" => self.read_picture(sheet, obj, anchor),
+            "graphicFrame" => self.read_chart(sheet, obj, anchor),
+            "sp" | "cxnSp" => Ok(self.read_shape_obj(sheet, obj, anchor, depth > 0)),
+            "grpSp" => self.read_group(sheet, obj, anchor, depth),
+            _ => Ok(None),
+        }
+    }
+
+    fn read_picture(&mut self, sheet: &mut Sheet, obj: &El, anchor: Anchor) -> Result<Option<ObjRef>, IoError> {
+        // An SVG picture as Excel writes it: the blip embeds a
+        // raster fallback and an `asvg:svgBlip` extension the
+        // vector. The vector is the picture; the fallback is
+        // for readers without SVG.
+        let blip = obj.path(&["blipFill", "blip"]);
+        let svg_rid = blip
+            .and_then(|b| b.child("extLst"))
+            .and_then(|x| x.children.iter().find(|e| e.name == "ext" && e.attr("uri") == Some("{96DAC541-7B7A-43D3-8B79-37D633B846F1}")))
+            .and_then(|e| e.child("svgBlip"))
+            .and_then(|svg| svg.attr("embed"));
+        let Some(rid) = svg_rid.or_else(|| blip.and_then(|b| b.attr("embed"))) else { return Ok(None) };
+        let Some(rel) = self.rels.iter().find(|r| r.id == rid && !r.external) else {
+            self.cx.warn("a linked (not embedded) picture was skipped");
+            return Ok(None);
+        };
+        let target = rel.target.clone();
+        let Some(data) = self.cx.pkg.read(&target)? else {
+            self.cx.warn(format!("missing picture {target}"));
+            return Ok(None);
+        };
+        let alt = obj.path(&["nvPicPr", "cNvPr"]).and_then(|c| c.attr("descr")).unwrap_or("").to_string();
+        let name = custom_name(obj.path(&["nvPicPr", "cNvPr"]).and_then(|c| c.attr("name")));
+        // The picture border: `a:ln` in its `spPr`, as a shape's outline.
+        let border = outline::read(obj.path(&["spPr", "ln"]), None, self.cx.shape_outline_theme.as_ref());
+        let (line, line_width_pt) = if border.no_line { (None, None) } else { (Some(border.color), border.width_pt) };
+        let id = self.cx.drawing_object_id(saved_object_id(obj, "nvPicPr"));
+        sheet.images.push(Image { id, anchor, data: data.into(), mime: mime_for(&target).to_string(), alt, name, line, line_width_pt });
+        Ok(Some(ObjRef::new(ObjKind::Image, id)))
+    }
+
+    fn read_chart(&mut self, sheet: &mut Sheet, obj: &El, anchor: Anchor) -> Result<Option<ObjRef>, IoError> {
+        let Some(gd) = obj.path(&["graphic", "graphicData"]) else { return Ok(None) };
+        let uri = gd.attr("uri").unwrap_or("");
+        if let Some(rid) = gd.child("chart").and_then(|c| c.attr("id")) {
+            let Some(rel) = self.rels.iter().find(|r| r.id == rid) else {
+                self.cx.warn(format!("a chart without its chart part was skipped ({}, object {})", self.part, self.n));
+                return Ok(None);
+            };
+            let target = rel.target.clone();
+            if let Some(cx_xml) = self.cx.optional_xml(&target)? {
+                let chartex = uri.contains("chartex");
+                let was_exceeded = self.cx.chart_budget.exceeded;
+                let read = if chartex {
+                    crate::chartex::read_chartex(&cx_xml).map(|c| (c, Vec::new()))
+                } else {
+                    crate::chart::read_chart_with_budget(&cx_xml, &mut self.cx.chart_budget)
+                };
+                match read {
+                    Some((mut ch, caches)) => {
+                        ch.id = self.cx.drawing_object_id(saved_object_id(obj, "nvGraphicFramePr"));
+                        ch.anchor = anchor;
+                        if !was_exceeded && self.cx.chart_budget.exceeded {
+                            self.cx.warn("cached chart points were dropped after the workbook's chart import budget was exceeded");
+                        }
+                        if !caches.is_empty() {
+                            self.cx.pivot_charts.push((ch.id, caches));
+                        }
+                        if !chartex {
+                            self.cx.chart_parts.push((ch.id, target.clone()));
+                        }
+                        let id = ch.id;
+                        sheet.charts.push(ch);
+                        return Ok(Some(ObjRef::new(ObjKind::Chart, id)));
+                    }
+                    None => self.cx.warn(format!("chart {target} has no supported plot and was skipped")),
+                }
+            } else {
+                self.cx.warn(format!("chart {target} is missing from the package and was skipped ({}, object {})", self.part, self.n));
+            }
+        } else if uri.contains("chartex") || uri.contains("chartEx") {
+            self.cx.warn(format!("a histogram, waterfall, treemap… chart without its chart part was skipped ({}, object {})", self.part, self.n));
+        } else {
+            self.cx.warn(format!("an embedded object (SmartArt, OLE…) was skipped ({}, object {})", self.part, self.n));
+        }
+        Ok(None)
+    }
+
+    fn read_shape_obj(&mut self, sheet: &mut Sheet, obj: &El, anchor: Anchor, grouped: bool) -> Option<ObjRef> {
+        let s = read_shape(obj, anchor, self.cx.shape_outline_theme.as_ref(), grouped)?;
+        let nv = if obj.name == "cxnSp" { "nvCxnSpPr" } else { "nvSpPr" };
+        let saved = saved_object_id(obj, nv);
+        let id = self.cx.drawing_object_id(saved);
+        if let Some(saved) = saved {
+            self.saved_ids.push((saved, id));
+        }
+        let kind = if s.kind == ShapeKind::Equation { ObjKind::Equation } else { ObjKind::Shape };
+        sheet.shapes.push(Shape { id, ..s });
+        Some(ObjRef::new(kind, id))
+    }
+
+    /// A group (`xdr:grpSp`): each child's transform box is in the child
+    /// space `a:chOff`/`a:chExt` name, mapped onto the group's sheet box
+    /// (`a:off`/`a:ext` at the top level is the anchor's box; a nested
+    /// group's box was itself mapped by its parent, so the transforms
+    /// compose). A group left with fewer than two readable members
+    /// dissolves: the member, if any, stands in its place.
+    fn read_group(&mut self, sheet: &mut Sheet, obj: &El, anchor: Anchor, depth: usize) -> Result<Option<ObjRef>, IoError> {
+        if depth >= 32 {
+            self.cx.warn(format!("a group nested too deeply was skipped ({}, object {})", self.part, self.n));
+            return Ok(None);
+        }
+        let group_box = sheet.anchor_box(&anchor);
+        let xfrm = obj.path(&["grpSpPr", "xfrm"]);
+        let ch_off =
+            xfrm.and_then(|x| x.child("chOff")).map(|c| (emu_px(c.attr_i64("x")), emu_px(c.attr_i64("y")))).unwrap_or((group_box.0, group_box.1));
+        let ch_ext = xfrm
+            .and_then(|x| x.child("chExt"))
+            .map(|c| (emu_px(c.attr_i64("cx")).max(0.0), emu_px(c.attr_i64("cy")).max(0.0)))
+            .unwrap_or((group_box.2, group_box.3));
+        let sx = if ch_ext.0 > 0.0 { f64::from(group_box.2) / f64::from(ch_ext.0) } else { 1.0 };
+        let sy = if ch_ext.1 > 0.0 { f64::from(group_box.3) / f64::from(ch_ext.1) } else { 1.0 };
+        let id = self.cx.drawing_object_id(saved_object_id(obj, "nvGrpSpPr"));
+        let name = custom_group_name(obj.path(&["nvGrpSpPr", "cNvPr"]).and_then(|c| c.attr("name")));
+        let mut members: Vec<ObjRef> = Vec::new();
+        for child in &obj.children {
+            if child.name == "nvGrpSpPr" || child.name == "grpSpPr" {
+                continue;
+            }
+            for inner in alternate_objects(child) {
+                let (cx, cy, cw, ch) = object_xfrm_box(inner).unwrap_or((ch_off.0, ch_off.1, ch_ext.0, ch_ext.1));
+                let mut sheet_box = (
+                    (f64::from(group_box.0) + (f64::from(cx) - f64::from(ch_off.0)) * sx) as f32,
+                    (f64::from(group_box.1) + (f64::from(cy) - f64::from(ch_off.1)) * sy) as f32,
+                    (f64::from(cw) * sx).abs() as f32,
+                    (f64::from(ch) * sy).abs() as f32,
+                );
+                if connector_quarter_turn(inner) {
+                    let (x, y, w, h) = sheet_box;
+                    sheet_box = (x + (w - h) / 2.0, y + (h - w) / 2.0, h, w);
+                }
+                let mut child_anchor = anchor;
+                sheet.set_anchor_box(&mut child_anchor, sheet_box);
+                if let Some(member) = self.read_object(sheet, inner, child_anchor, depth + 1)?
+                    && !members.contains(&member)
+                {
+                    members.push(member);
+                }
+            }
+        }
+        if members.len() >= 2 {
+            sheet.groups.push(ObjectGroup { id, anchor, name, members });
+            Ok(Some(ObjRef::new(ObjKind::Group, id)))
+        } else {
+            Ok(members.into_iter().next())
+        }
+    }
+}
+
 pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(), IoError> {
     let Some(bytes) = cx.pkg.read(part)? else {
         cx.warn(format!("missing part {part}"));
@@ -197,113 +426,16 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(
             CraftItem::Other(_) => {}
         }
     }
-    let mut saved_ids: Vec<(u64, u32)> = Vec::new();
+    let mut reader = DrawingReader { cx, rels: &rels, part, n: 0, saved_ids: Vec::new() };
     for (n, craft_a) in anchors.into_iter().chain(alt_anchors.iter()).enumerate() {
         let anchor = placement_to_anchor(&craft_a.placement, sheet);
-        let n = n + 1;
+        reader.n = n + 1;
         let obj_el = from_craft_el(&craft_a.object);
-        let objs: Vec<&El> = match obj_el.name.as_str() {
-            "AlternateContent" => obj_el
-                .child("Choice")
-                .filter(|c| {
-                    c.child("graphicFrame").is_some()
-                        || c.child("sp").and_then(|sp| sp.child("txBody")).and_then(crate::omml::equation_source).is_some()
-                })
-                .or_else(|| obj_el.child("Fallback"))
-                .map(|c| c.children.iter().collect())
-                .unwrap_or_default(),
-            _ => vec![&obj_el],
-        };
-        for obj in objs {
-            match obj.name.as_str() {
-                "pic" => {
-                    // An SVG picture as Excel writes it: the blip embeds a
-                    // raster fallback and an `asvg:svgBlip` extension the
-                    // vector. The vector is the picture; the fallback is
-                    // for readers without SVG.
-                    let blip = obj.path(&["blipFill", "blip"]);
-                    let svg_rid = blip
-                        .and_then(|b| b.child("extLst"))
-                        .and_then(|x| x.children.iter().find(|e| e.name == "ext" && e.attr("uri") == Some("{96DAC541-7B7A-43D3-8B79-37D633B846F1}")))
-                        .and_then(|e| e.child("svgBlip"))
-                        .and_then(|svg| svg.attr("embed"));
-                    let Some(rid) = svg_rid.or_else(|| blip.and_then(|b| b.attr("embed"))) else { continue };
-                    let Some(rel) = rels.iter().find(|r| r.id == rid && !r.external) else {
-                        cx.warn("a linked (not embedded) picture was skipped");
-                        continue;
-                    };
-                    let target = rel.target.clone();
-                    let Some(data) = cx.pkg.read(&target)? else {
-                        cx.warn(format!("missing picture {target}"));
-                        continue;
-                    };
-                    let alt = obj.path(&["nvPicPr", "cNvPr"]).and_then(|c| c.attr("descr")).unwrap_or("").to_string();
-                    let name = custom_name(obj.path(&["nvPicPr", "cNvPr"]).and_then(|c| c.attr("name")));
-                    // The picture border: `a:ln` in its `spPr`, as a shape's outline.
-                    let border = outline::read(obj.path(&["spPr", "ln"]), None, cx.shape_outline_theme.as_ref());
-                    let (line, line_width_pt) = if border.no_line { (None, None) } else { (Some(border.color), border.width_pt) };
-                    let id = cx.drawing_object_id(saved_object_id(obj, "nvPicPr"));
-                    sheet.images.push(Image { id, anchor, data: data.into(), mime: mime_for(&target).to_string(), alt, name, line, line_width_pt });
-                }
-                "graphicFrame" => {
-                    let Some(gd) = obj.path(&["graphic", "graphicData"]) else { continue };
-                    let uri = gd.attr("uri").unwrap_or("");
-                    if let Some(rid) = gd.child("chart").and_then(|c| c.attr("id")) {
-                        let Some(rel) = rels.iter().find(|r| r.id == rid) else {
-                            cx.warn(format!("a chart without its chart part was skipped ({part}, object {n})"));
-                            continue;
-                        };
-                        let target = rel.target.clone();
-                        if let Some(cx_xml) = cx.optional_xml(&target)? {
-                            let chartex = uri.contains("chartex");
-                            let was_exceeded = cx.chart_budget.exceeded;
-                            let read = if chartex {
-                                crate::chartex::read_chartex(&cx_xml).map(|c| (c, Vec::new()))
-                            } else {
-                                crate::chart::read_chart_with_budget(&cx_xml, &mut cx.chart_budget)
-                            };
-                            match read {
-                                Some((mut ch, caches)) => {
-                                    ch.id = cx.drawing_object_id(saved_object_id(obj, "nvGraphicFramePr"));
-                                    ch.anchor = anchor;
-                                    if !was_exceeded && cx.chart_budget.exceeded {
-                                        cx.warn("cached chart points were dropped after the workbook's chart import budget was exceeded");
-                                    }
-                                    if !caches.is_empty() {
-                                        cx.pivot_charts.push((ch.id, caches));
-                                    }
-                                    if !chartex {
-                                        cx.chart_parts.push((ch.id, target.clone()));
-                                    }
-                                    sheet.charts.push(ch);
-                                }
-                                None => cx.warn(format!("chart {target} has no supported plot and was skipped")),
-                            }
-                        } else {
-                            cx.warn(format!("chart {target} is missing from the package and was skipped ({part}, object {n})"));
-                        }
-                    } else if uri.contains("chartex") || uri.contains("chartEx") {
-                        cx.warn(format!("a histogram, waterfall, treemap… chart without its chart part was skipped ({part}, object {n})"));
-                    } else {
-                        cx.warn(format!("an embedded object (SmartArt, OLE…) was skipped ({part}, object {n})"));
-                    }
-                }
-                "sp" | "cxnSp" => {
-                    if let Some(s) = read_shape(obj, anchor, cx.shape_outline_theme.as_ref()) {
-                        let nv = if obj.name == "cxnSp" { "nvCxnSpPr" } else { "nvSpPr" };
-                        let saved = saved_object_id(obj, nv);
-                        let id = cx.drawing_object_id(saved);
-                        if let Some(saved) = saved {
-                            saved_ids.push((saved, id));
-                        }
-                        sheet.shapes.push(Shape { id, ..s });
-                    }
-                }
-                "grpSp" => cx.warn(format!("grouped shapes are not supported and were skipped ({part}, object {n})")),
-                _ => {}
-            }
+        for obj in alternate_objects(&obj_el) {
+            reader.read_object(sheet, obj, anchor, 0)?;
         }
     }
+    let saved_ids = reader.saved_ids;
     // Connector glue names shapes by their saved `cNvPr` id; remap to the
     // ids this workbook gave them, detaching glue to shapes not read.
     for sh in &mut sheet.shapes {
@@ -319,9 +451,11 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(
         }
     }
     reconstruct_connector_routes(sheet);
+    // Group anchors are their members' bounding boxes; the members'
+    // boxes are final only once connector routes are reconstructed.
+    sheet.sync_groups();
     Ok(())
 }
-
 /// Reconstruct elbow/curved routes from preset + adjustments + flips +
 /// rotation inside the placement box. Simple routes that match the
 /// automatic side-aware route stay automatic (they reroute when a glued
@@ -530,9 +664,9 @@ fn connector_form_for(c: &Connector, route: &[(f32, f32)]) -> ConnectorForm {
     connector_xlsx_form(c.kind, route)
 }
 
-fn read_shape(obj: &El, anchor: Anchor, theme: Option<&OutlineTheme>) -> Option<Shape> {
+fn read_shape(obj: &El, anchor: Anchor, theme: Option<&OutlineTheme>, grouped: bool) -> Option<Shape> {
     let sp = obj.child("spPr")?;
-    if let Some(shape) = ink::read(obj, anchor) {
+    if let Some(shape) = ink::read(obj, anchor, grouped) {
         return Some(shape);
     }
     let prst = sp.child("prstGeom").and_then(|g| g.attr("prst")).unwrap_or("rect");
@@ -979,35 +1113,181 @@ pub enum Obj<'a> {
     Shape(&'a Shape),
 }
 
-/// The drawing part for a sheet's objects (relationship ids already assigned).
-pub fn write_drawing(sheet: &Sheet, theme: &Theme, objs: &[Obj<'_>]) -> String {
-    // Excel repairs a drawing whose connector glue (`a:stCxn`/`a:endCxn`)
-    // names a shape that appears later in the part: it drops that
-    // connector and everything after it. A connector can precede its
-    // target in model (z) order when an endpoint is reattached to a
-    // newer shape, so write objects in an order where every glued
-    // target precedes its connector, moving objects as little as
-    // possible from their model order.
-    let model_id_of = |o: &Obj<'_>| match o {
+/// One object rendered for writing: its element (without an anchor, so
+/// it can stand alone or inside a group), where it anchors when it does
+/// stand alone, and its sheet box.
+struct Rendered {
+    object: craft_xml::El,
+    placement: CraftPlacement,
+    id: u32,
+    kind: ObjKind,
+    box_: (f32, f32, f32, f32),
+    /// A connector's transform already names its endpoint frame in sheet
+    /// coordinates, so grouping leaves it alone; every other object's
+    /// transform is patched to its sheet box when it enters a group.
+    connector: bool,
+    /// The shapes its connector glue names, if it is a connector.
+    glue: Vec<u32>,
+}
+
+/// Renders one object; `name` is its positional name number. The
+/// `cNvPr` id carries the model id plus one, so reopening the file
+/// keeps each object's identity instead of renumbering it by position;
+/// the name stays positional.
+fn render_obj(sheet: &Sheet, theme: &Theme, o: &Obj<'_>, name: usize) -> Option<Rendered> {
+    let model_id = match o {
         Obj::Image(img, _) => img.id,
         Obj::Chart(ch, _) => ch.id,
         Obj::Shape(sh) => sh.id,
     };
-    let mut order: Vec<usize> = Vec::with_capacity(objs.len());
-    let mut placed = vec![false; objs.len()];
-    while order.len() < objs.len() {
-        let mut progressed = false;
-        for (i, o) in objs.iter().enumerate() {
-            if placed[i] {
-                continue;
+    let id = u64::from(model_id) + 1;
+    match o {
+        Obj::Image(img, rid) => {
+            let placement = to_placement(sheet, &img.anchor);
+            let pic_name = if img.name.trim().is_empty() { format!("Picture {name}") } else { img.name.clone() };
+            let mut anchor = CraftAnchor::picture(placement.clone(), u32::try_from(id).unwrap_or(u32::MAX), &pic_name, &img.alt, rid);
+            if let Some(border) = img.line
+                && let Some(sp) = anchor.object.child_mut("xdr:spPr")
+            {
+                let width = craft_drawingml::pt_to_emu(img.line_width_pt.filter(|w| w.is_finite()).map_or(0.75, |w| w.clamp(0.0, 1584.0)));
+                let fill = srgb(&border, theme).map_or_else(String::new, |c| format!("<a:solidFill>{c}</a:solidFill>"));
+                if let Some(ln) = parse_craft_fragment(&format!("<a:ln w=\"{width}\">{fill}</a:ln>")) {
+                    sp.children.push(craft_xml::Node::El(ln));
+                }
             }
-            let deps_met = match o {
-                Obj::Shape(sh) => sh.format.connector.as_ref().is_none_or(|c| {
-                    [c.start, c.end].into_iter().flatten().all(|g| objs.iter().enumerate().all(|(j, other)| model_id_of(other) != g.id || placed[j]))
-                }),
-                _ => true,
+            if let Some(ext) = anchor.object.child_mut("xdr:spPr").and_then(|sp| sp.child_mut("a:xfrm")).and_then(|x| x.child_mut("a:ext")) {
+                let e = |v: f32| ((v.max(0.0) as f64) * EMU_PER_PX).round() as i64;
+                ext.set_attr("cx", e(img.anchor.width));
+                ext.set_attr("cy", e(img.anchor.height));
+            }
+            // An SVG picture needs the `asvg:svgBlip` extension for
+            // Excel to show it as a vector; a plain blip embedding an
+            // SVG part is not a picture Excel draws. Excel's own
+            // files embed a raster fallback in the blip and the SVG
+            // in the extension; here both name the SVG part, as
+            // there is no raster rendering to fall back to, so a
+            // reader without SVG shows a placeholder instead.
+            if img.mime.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("image/svg+xml")
+                && let Some(blip) = anchor.object.child_mut("xdr:blipFill").and_then(|fill| fill.child_mut("a:blip"))
+            {
+                blip.children.push(craft_xml::Node::El(
+                    craft_xml::El::new("a:extLst").with_child(
+                        craft_xml::El::new("a:ext").with_attr("uri", "{96DAC541-7B7A-43D3-8B79-37D633B846F1}").with_child(
+                            craft_xml::El::new("asvg:svgBlip")
+                                .with_attr("xmlns:asvg", "http://schemas.microsoft.com/office/drawing/2016/SVG/main")
+                                .with_attr("r:embed", rid.as_str()),
+                        ),
+                    ),
+                ));
+            }
+            Some(Rendered {
+                object: anchor.object,
+                placement,
+                id: model_id,
+                kind: ObjKind::Image,
+                box_: sheet.anchor_box(&img.anchor),
+                connector: false,
+                glue: Vec::new(),
+            })
+        }
+        Obj::Chart(ch, rid) if crate::chartex::is_chartex(ch.kind) => {
+            let placement = to_placement(sheet, &ch.anchor);
+            let (prefix, ns) = crate::chartex::requires(ch.kind);
+            let xml = format!(
+                "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:{prefix}=\"{ns}\" Requires=\"{prefix}\"><xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{id}\" name=\"Chart {}\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>{}<a:graphic><a:graphicData uri=\"http://schemas.microsoft.com/office/drawing/2014/chartex\"><cx:chart xmlns:cx=\"http://schemas.microsoft.com/office/drawing/2014/chartex\" r:id=\"{rid}\"/></a:graphicData></a:graphic></xdr:graphicFrame></mc:Choice><mc:Fallback><xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"0\" name=\"\"/><xdr:cNvSpPr><a:spLocks noTextEdit=\"1\"/></xdr:cNvSpPr></xdr:nvSpPr><xdr:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang=\"en-US\"/><a:t>This chart type can't be shown by this application.</a:t></a:r></a:p></xdr:txBody></xdr:sp></mc:Fallback></mc:AlternateContent>",
+                name,
+                xfrm(&ch.anchor, "xdr:xfrm"),
+                xfrm(&ch.anchor, "a:xfrm")
+            );
+            parse_craft_fragment(&xml).map(|object| Rendered {
+                object,
+                placement,
+                id: model_id,
+                kind: ObjKind::Chart,
+                box_: sheet.anchor_box(&ch.anchor),
+                connector: false,
+                glue: Vec::new(),
+            })
+        }
+        Obj::Chart(ch, rid) => {
+            let placement = to_placement(sheet, &ch.anchor);
+            let mut anchor = CraftAnchor::chart(placement.clone(), u32::try_from(id).unwrap_or(u32::MAX), &format!("Chart {name}"), rid);
+            if let Some(ext) = anchor.object.child_mut("xdr:xfrm").and_then(|x| x.child_mut("a:ext")) {
+                let e = |v: f32| ((v.max(0.0) as f64) * EMU_PER_PX).round() as i64;
+                ext.set_attr("cx", e(ch.anchor.width));
+                ext.set_attr("cy", e(ch.anchor.height));
+            }
+            Some(Rendered {
+                object: anchor.object,
+                placement,
+                id: model_id,
+                kind: ObjKind::Chart,
+                box_: sheet.anchor_box(&ch.anchor),
+                connector: false,
+                glue: Vec::new(),
+            })
+        }
+        Obj::Shape(sh) if sh.kind == ShapeKind::Equation => {
+            let placement = to_placement(sheet, &sh.anchor);
+            let mut xml = String::new();
+            write_equation(&mut xml, sh, id, name, theme);
+            parse_craft_fragment(&xml).map(|object| Rendered {
+                object,
+                placement,
+                id: model_id,
+                kind: ObjKind::Equation,
+                box_: sheet.anchor_box(&sh.anchor),
+                connector: false,
+                glue: Vec::new(),
+            })
+        }
+        Obj::Shape(sh) => {
+            let route = sheet.connector_skeleton(sh);
+            let ink_xml = ink::write(sh, theme, id, name);
+            // A connector anchors on its endpoint-to-endpoint frame,
+            // not the route bounding box its model anchor holds, so
+            // the anchor, `a:off`/`a:ext` and the preset corners all
+            // agree on where the glued ends are.
+            let placement = match (&ink_xml, &sh.format.connector, &route) {
+                (None, Some(c), Some(r)) if r.len() >= 2 => {
+                    let mut a = sh.anchor;
+                    sheet.set_anchor_box(&mut a, connector_form_for(c, r).placed);
+                    to_placement(sheet, &a)
+                }
+                _ => to_placement(sheet, &sh.anchor),
             };
-            if deps_met {
+            let connector = ink_xml.is_none() && sh.format.connector.is_some();
+            let glue = sh.format.connector.as_ref().map(|c| [c.start, c.end].into_iter().flatten().map(|g| g.id).collect()).unwrap_or_default();
+            let xml = if let Some(xml) = ink_xml {
+                xml
+            } else {
+                let mut s = String::new();
+                write_plain_shape(&mut s, sheet, sh, id, name, theme, route);
+                s
+            };
+            parse_craft_fragment(&xml).map(|object| Rendered {
+                object,
+                placement,
+                id: model_id,
+                kind: ObjKind::Shape,
+                box_: sheet.anchor_box(&sh.anchor),
+                connector,
+                glue,
+            })
+        }
+    }
+}
+
+/// An order of `0..deps.len()` where every entry follows the entries it
+/// depends on, moving entries as little as possible from their given
+/// order. A dependency cycle keeps the remaining given order.
+fn dep_order(deps: &[Vec<usize>]) -> Vec<usize> {
+    let mut order: Vec<usize> = Vec::with_capacity(deps.len());
+    let mut placed = vec![false; deps.len()];
+    while order.len() < deps.len() {
+        let mut progressed = false;
+        for (i, d) in deps.iter().enumerate() {
+            if !placed[i] && d.iter().all(|&j| j == i || placed[j]) {
                 placed[i] = true;
                 order.push(i);
                 progressed = true;
@@ -1024,122 +1304,302 @@ pub fn write_drawing(sheet: &Sheet, theme: &Theme, objs: &[Obj<'_>]) -> String {
             break;
         }
     }
-    let mut items = Vec::with_capacity(objs.len());
-    for (i, o) in order.iter().map(|&i| (i, &objs[i])) {
-        // The `cNvPr` id carries the model id plus one, so reopening
-        // the file keeps each object's identity instead of
-        // renumbering it by position; the name stays positional.
-        let model_id = match o {
-            Obj::Image(img, _) => img.id,
-            Obj::Chart(ch, _) => ch.id,
-            Obj::Shape(sh) => sh.id,
-        };
-        let id = u64::from(model_id) + 1;
-        let name = i + 1;
-        match o {
-            Obj::Image(img, rid) => {
-                let placement = to_placement(sheet, &img.anchor);
-                let pic_name = if img.name.trim().is_empty() { format!("Picture {name}") } else { img.name.clone() };
-                let mut anchor = CraftAnchor::picture(placement, u32::try_from(id).unwrap_or(u32::MAX), &pic_name, &img.alt, rid);
-                if let Some(border) = img.line
-                    && let Some(sp) = anchor.object.child_mut("xdr:spPr")
-                {
-                    let width = craft_drawingml::pt_to_emu(img.line_width_pt.filter(|w| w.is_finite()).map_or(0.75, |w| w.clamp(0.0, 1584.0)));
-                    let fill = srgb(&border, theme).map_or_else(String::new, |c| format!("<a:solidFill>{c}</a:solidFill>"));
-                    if let Some(ln) = parse_craft_fragment(&format!("<a:ln w=\"{width}\">{fill}</a:ln>")) {
-                        sp.children.push(craft_xml::Node::El(ln));
+    order
+}
+
+/// A built element ready to stand at the top level or inside a group:
+/// a leaf object, or a whole `xdr:grpSp`. `patch` is the sheet box a
+/// leaf's transform must name once it sits inside a group (the group's
+/// child space is the sheet, identity); it is applied only when a group
+/// actually wraps the leaf, so a leaf that ends up standing alone keeps
+/// the transform a top-level object carries.
+struct Built {
+    el: craft_xml::El,
+    box_: (f32, f32, f32, f32),
+    patch: Option<(f32, f32, f32, f32)>,
+    /// The rendered object this is, for a leaf; `None` for a group.
+    rendered: Option<usize>,
+    /// Rendered leaves under this element.
+    leaves: usize,
+}
+
+/// Names a group child's transform box in sheet coordinates.
+fn patch_child_xfrm(el: &mut craft_xml::El, box_: (f32, f32, f32, f32)) {
+    fn set_off_ext(xfrm: &mut craft_xml::El, box_: (f32, f32, f32, f32)) {
+        let emu = |v: f32| (f64::from(v) * EMU_PER_PX).round() as i64;
+        if let Some(off) = xfrm.child_mut("a:off") {
+            off.set_attr("x", emu(box_.0));
+            off.set_attr("y", emu(box_.1));
+        }
+        if let Some(ext) = xfrm.child_mut("a:ext") {
+            ext.set_attr("cx", emu(box_.2.max(0.0)));
+            ext.set_attr("cy", emu(box_.3.max(0.0)));
+        }
+    }
+    match el.name.as_str() {
+        // An equation or a chartex chart: both branches name the box.
+        "mc:AlternateContent" => {
+            for branch in el.elements_mut() {
+                for child in branch.elements_mut() {
+                    patch_child_xfrm(child, box_);
+                }
+            }
+        }
+        "xdr:graphicFrame" => {
+            if let Some(xfrm) = el.child_mut("xdr:xfrm") {
+                set_off_ext(xfrm, box_);
+            }
+        }
+        _ => {
+            if let Some(xfrm) = el.child_mut("xdr:spPr").and_then(|sp| sp.child_mut("a:xfrm")) {
+                set_off_ext(xfrm, box_);
+            }
+        }
+    }
+}
+
+/// Builds groups (`xdr:grpSp`) from the rendered objects, marking each
+/// rendered leaf emitted once. A group whose members render to fewer
+/// than two leaves (a member the drawing does not hold, such as a
+/// slicer, or one already emitted through another group) dissolves:
+/// its leaves stand in its place.
+struct GroupWriter<'a> {
+    sheet: &'a Sheet,
+    rendered: &'a [Rendered],
+    by_id: &'a std::collections::HashMap<u32, usize>,
+    emitted: std::collections::HashSet<usize>,
+    stack: Vec<u32>,
+}
+
+impl GroupWriter<'_> {
+    /// The rendered object a member names, if the drawing holds it.
+    /// Equations are shapes in the drawing, so the two kinds match.
+    fn rendered_of(&self, member: ObjRef) -> Option<usize> {
+        let idx = *self.by_id.get(&member.id)?;
+        let kind = self.rendered[idx].kind;
+        (kind == member.kind || matches!((kind, member.kind), (ObjKind::Shape, ObjKind::Equation) | (ObjKind::Equation, ObjKind::Shape)))
+            .then_some(idx)
+    }
+
+    /// The rendered leaves under a member (itself, or a group's
+    /// descendants).
+    fn leaves_of(&self, member: ObjRef) -> Vec<usize> {
+        if member.kind == ObjKind::Group {
+            self.sheet.group_descendants(member).into_iter().filter(|d| d.kind != ObjKind::Group).filter_map(|d| self.rendered_of(d)).collect()
+        } else {
+            self.rendered_of(member).into_iter().collect()
+        }
+    }
+
+    fn build_member(&mut self, member: ObjRef) -> Vec<Built> {
+        if member.kind == ObjKind::Group {
+            return self.build_group(member.id);
+        }
+        match self.rendered_of(member) {
+            Some(idx) if self.emitted.insert(idx) => {
+                let r = &self.rendered[idx];
+                vec![Built {
+                    el: r.object.clone(),
+                    box_: r.box_,
+                    patch: if r.connector { None } else { Some(r.box_) },
+                    rendered: Some(idx),
+                    leaves: 1,
+                }]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn build_group(&mut self, gid: u32) -> Vec<Built> {
+        if self.stack.len() >= 32 || self.stack.contains(&gid) {
+            return Vec::new();
+        }
+        let Some(group) = self.sheet.groups.iter().find(|g| g.id == gid) else { return Vec::new() };
+        let members = group.members.clone();
+        let name = if group.name.trim().is_empty() { format!("Group {gid}") } else { group.name.clone() };
+        // Children in member order, except that a connector's glue
+        // target inside the group is written before the connector:
+        // Excel repairs a drawing whose glue names a shape that
+        // appears later in the part, dropping that connector and
+        // everything after it.
+        let member_leaves: Vec<Vec<usize>> = members.iter().map(|m| self.leaves_of(*m)).collect();
+        let deps: Vec<Vec<usize>> = member_leaves
+            .iter()
+            .enumerate()
+            .map(|(i, leaves)| {
+                let mut deps = Vec::new();
+                for &leaf in leaves {
+                    for target in &self.rendered[leaf].glue {
+                        if let Some(&t) = self.by_id.get(target)
+                            && let Some(j) = member_leaves.iter().position(|ls| ls.contains(&t))
+                            && j != i
+                            && !deps.contains(&j)
+                        {
+                            deps.push(j);
+                        }
                     }
                 }
-                if let Some(ext) = anchor.object.child_mut("xdr:spPr").and_then(|sp| sp.child_mut("a:xfrm")).and_then(|x| x.child_mut("a:ext")) {
-                    let e = |v: f32| ((v.max(0.0) as f64) * EMU_PER_PX).round() as i64;
-                    ext.set_attr("cx", e(img.anchor.width));
-                    ext.set_attr("cy", e(img.anchor.height));
-                }
-                // An SVG picture needs the `asvg:svgBlip` extension for
-                // Excel to show it as a vector; a plain blip embedding an
-                // SVG part is not a picture Excel draws. Excel's own
-                // files embed a raster fallback in the blip and the SVG
-                // in the extension; here both name the SVG part, as
-                // there is no raster rendering to fall back to, so a
-                // reader without SVG shows a placeholder instead.
-                if img.mime.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("image/svg+xml")
-                    && let Some(blip) = anchor.object.child_mut("xdr:blipFill").and_then(|fill| fill.child_mut("a:blip"))
-                {
-                    blip.children.push(craft_xml::Node::El(
-                        craft_xml::El::new("a:extLst").with_child(
-                            craft_xml::El::new("a:ext").with_attr("uri", "{96DAC541-7B7A-43D3-8B79-37D633B846F1}").with_child(
-                                craft_xml::El::new("asvg:svgBlip")
-                                    .with_attr("xmlns:asvg", "http://schemas.microsoft.com/office/drawing/2016/SVG/main")
-                                    .with_attr("r:embed", rid.as_str()),
-                            ),
-                        ),
-                    ));
-                }
-                items.push(CraftItem::Anchor(anchor));
+                deps
+            })
+            .collect();
+        self.stack.push(gid);
+        let mut children: Vec<Built> = Vec::new();
+        for i in dep_order(&deps) {
+            children.extend(self.build_member(members[i]));
+        }
+        self.stack.pop();
+        let leaves: usize = children.iter().map(|c| c.leaves).sum();
+        if leaves < 2 || (children.len() < 2 && children[0].el.name != "xdr:grpSp") {
+            return children;
+        }
+        let box_ = children.iter().map(|c| c.box_).fold(None::<(f32, f32, f32, f32)>, |acc, b| match acc {
+            None => Some((b.0, b.1, b.0 + b.2, b.1 + b.3)),
+            Some((x0, y0, x1, y1)) => Some((x0.min(b.0), y0.min(b.1), x1.max(b.0 + b.2), y1.max(b.1 + b.3))),
+        });
+        let Some((x0, y0, x1, y1)) = box_ else { return children };
+        let box_ = (x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0));
+        // The child space is the sheet itself (`chOff`/`chExt` name the
+        // same box as `off`/`ext`), so children keep their sheet
+        // coordinates inside the group.
+        let emu = |v: f32| (f64::from(v) * EMU_PER_PX).round() as i64;
+        let off = || craft_xml::El::new("a:off").with_attr("x", emu(box_.0)).with_attr("y", emu(box_.1));
+        let ext = || craft_xml::El::new("a:ext").with_attr("cx", emu(box_.2)).with_attr("cy", emu(box_.3));
+        let ch_off = || craft_xml::El::new("a:chOff").with_attr("x", emu(box_.0)).with_attr("y", emu(box_.1));
+        let ch_ext = || craft_xml::El::new("a:chExt").with_attr("cx", emu(box_.2)).with_attr("cy", emu(box_.3));
+        let mut grp = craft_xml::El::new("xdr:grpSp")
+            .with_child(
+                craft_xml::El::new("xdr:nvGrpSpPr")
+                    .with_child(craft_xml::El::new("xdr:cNvPr").with_attr("id", u64::from(gid) + 1).with_attr("name", name))
+                    .with_child(craft_xml::El::new("xdr:cNvGrpSpPr")),
+            )
+            .with_child(
+                craft_xml::El::new("xdr:grpSpPr")
+                    .with_child(craft_xml::El::new("a:xfrm").with_child(off()).with_child(ext()).with_child(ch_off()).with_child(ch_ext())),
+            );
+        for mut child in children {
+            if let Some(patch) = child.patch {
+                patch_child_xfrm(&mut child.el, patch);
             }
-            Obj::Chart(ch, rid) if crate::chartex::is_chartex(ch.kind) => {
-                let placement = to_placement(sheet, &ch.anchor);
-                let (prefix, ns) = crate::chartex::requires(ch.kind);
-                let xml = format!(
-                    "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:{prefix}=\"{ns}\" Requires=\"{prefix}\"><xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{id}\" name=\"Chart {}\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>{}<a:graphic><a:graphicData uri=\"http://schemas.microsoft.com/office/drawing/2014/chartex\"><cx:chart xmlns:cx=\"http://schemas.microsoft.com/office/drawing/2014/chartex\" r:id=\"{rid}\"/></a:graphicData></a:graphic></xdr:graphicFrame></mc:Choice><mc:Fallback><xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"0\" name=\"\"/><xdr:cNvSpPr><a:spLocks noTextEdit=\"1\"/></xdr:cNvSpPr></xdr:nvSpPr><xdr:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang=\"en-US\"/><a:t>This chart type can't be shown by this application.</a:t></a:r></a:p></xdr:txBody></xdr:sp></mc:Fallback></mc:AlternateContent>",
-                    name,
-                    xfrm(&ch.anchor, "xdr:xfrm"),
-                    xfrm(&ch.anchor, "a:xfrm")
-                );
-                if let Some(object) = parse_craft_fragment(&xml) {
-                    items.push(CraftItem::Anchor(CraftAnchor { placement, object, client_data: None }));
-                }
-            }
-            Obj::Chart(ch, rid) => {
-                let placement = to_placement(sheet, &ch.anchor);
-                let mut anchor = CraftAnchor::chart(placement, u32::try_from(id).unwrap_or(u32::MAX), &format!("Chart {name}"), rid);
-                if let Some(ext) = anchor.object.child_mut("xdr:xfrm").and_then(|x| x.child_mut("a:ext")) {
-                    let e = |v: f32| ((v.max(0.0) as f64) * EMU_PER_PX).round() as i64;
-                    ext.set_attr("cx", e(ch.anchor.width));
-                    ext.set_attr("cy", e(ch.anchor.height));
-                }
-                items.push(CraftItem::Anchor(anchor));
-            }
-            Obj::Shape(sh) if sh.kind == ShapeKind::Equation => {
-                let placement = to_placement(sheet, &sh.anchor);
-                let mut xml = String::new();
-                write_equation(&mut xml, sh, id, name, theme);
-                if let Some(object) = parse_craft_fragment(&xml) {
-                    items.push(CraftItem::Anchor(CraftAnchor { placement, object, client_data: None }));
-                }
-            }
-            Obj::Shape(sh) => {
-                let route = sheet.connector_skeleton(sh);
-                let ink_xml = ink::write(sh, theme, id, name);
-                // A connector anchors on its endpoint-to-endpoint frame,
-                // not the route bounding box its model anchor holds, so
-                // the anchor, `a:off`/`a:ext` and the preset corners all
-                // agree on where the glued ends are.
-                let placement = match (&ink_xml, &sh.format.connector, &route) {
-                    (None, Some(c), Some(r)) if r.len() >= 2 => {
-                        let mut a = sh.anchor;
-                        sheet.set_anchor_box(&mut a, connector_form_for(c, r).placed);
-                        to_placement(sheet, &a)
+            grp.push(child.el);
+        }
+        vec![Built { el: grp, box_, patch: None, rendered: None, leaves }]
+    }
+}
+
+/// The drawing part for a sheet's objects (relationship ids already assigned).
+pub fn write_drawing(sheet: &Sheet, theme: &Theme, objs: &[Obj<'_>]) -> String {
+    let rendered: Vec<Rendered> = objs.iter().enumerate().filter_map(|(i, o)| render_obj(sheet, theme, o, i + 1)).collect();
+    let mut by_id: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for (i, r) in rendered.iter().enumerate() {
+        by_id.entry(r.id).or_insert(i);
+    }
+    // The top level is a list of units: a top-level group (emitted once,
+    // at its first member's position, its other members nested inside
+    // it) or a single ungrouped object.
+    enum Unit {
+        Obj(usize),
+        Group(u32),
+    }
+    struct UnitInfo {
+        unit: Unit,
+        key: usize,
+        leaves: Vec<usize>,
+    }
+    let probe = GroupWriter { sheet, rendered: &rendered, by_id: &by_id, emitted: Default::default(), stack: Vec::new() };
+    let mut units: Vec<UnitInfo> = Vec::new();
+    let mut grouped: std::collections::HashSet<usize> = Default::default();
+    let mut seen_groups: Vec<u32> = Vec::new();
+    for group in &sheet.groups {
+        if seen_groups.contains(&group.id) || sheet.parent_group(ObjRef::new(ObjKind::Group, group.id)).is_some() {
+            continue;
+        }
+        seen_groups.push(group.id);
+        let leaves = probe.leaves_of(ObjRef::new(ObjKind::Group, group.id));
+        if leaves.len() < 2 {
+            continue;
+        }
+        grouped.extend(leaves.iter().copied());
+        let key = leaves.iter().min().copied().unwrap_or(0);
+        units.push(UnitInfo { unit: Unit::Group(group.id), key, leaves });
+    }
+    for i in 0..rendered.len() {
+        if !grouped.contains(&i) {
+            units.push(UnitInfo { unit: Unit::Obj(i), key: i, leaves: vec![i] });
+        }
+    }
+    units.sort_by_key(|u| u.key);
+    // Excel repairs a drawing whose connector glue (`a:stCxn`/`a:endCxn`)
+    // names a shape that appears later in the part: it drops that
+    // connector and everything after it. A connector can precede its
+    // target in model (z) order when an endpoint is reattached to a
+    // newer shape, and the target may sit inside a group, so write
+    // units in an order where every glued target's unit precedes its
+    // connector's unit, moving units as little as possible.
+    let mut unit_of: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for (u, info) in units.iter().enumerate() {
+        for &leaf in &info.leaves {
+            unit_of.entry(leaf).or_insert(u);
+        }
+    }
+    let deps: Vec<Vec<usize>> = units
+        .iter()
+        .enumerate()
+        .map(|(u, info)| {
+            let mut deps = Vec::new();
+            for &leaf in &info.leaves {
+                for target in &rendered[leaf].glue {
+                    if let Some(&t) = by_id.get(target)
+                        && let Some(&v) = unit_of.get(&t)
+                        && v != u
+                        && !deps.contains(&v)
+                    {
+                        deps.push(v);
                     }
-                    _ => to_placement(sheet, &sh.anchor),
-                };
-                let xml = if let Some(xml) = ink_xml {
-                    xml
-                } else {
-                    let mut s = String::new();
-                    write_plain_shape(&mut s, sheet, sh, id, name, theme, route);
-                    s
-                };
-                if let Some(object) = parse_craft_fragment(&xml) {
-                    items.push(CraftItem::Anchor(CraftAnchor { placement, object, client_data: None }));
                 }
             }
+            deps
+        })
+        .collect();
+    let mut writer = GroupWriter { sheet, rendered: &rendered, by_id: &by_id, emitted: Default::default(), stack: Vec::new() };
+    let mut items = Vec::with_capacity(units.len());
+    for u in dep_order(&deps) {
+        match units[u].unit {
+            Unit::Obj(idx) => {
+                if writer.emitted.insert(idx) {
+                    items.push(CraftItem::Anchor(CraftAnchor {
+                        placement: rendered[idx].placement.clone(),
+                        object: rendered[idx].object.clone(),
+                        client_data: None,
+                    }));
+                }
+            }
+            Unit::Group(gid) => {
+                for built in writer.build_group(gid) {
+                    let placement = match built.rendered {
+                        Some(idx) => rendered[idx].placement.clone(),
+                        None => {
+                            // The group's anchor, sized to the box its
+                            // members were written with.
+                            let mut anchor = sheet.groups.iter().find(|g| g.id == gid).map(|g| g.anchor).unwrap_or_default();
+                            sheet.set_anchor_box(&mut anchor, built.box_);
+                            to_placement(sheet, &anchor)
+                        }
+                    };
+                    items.push(CraftItem::Anchor(CraftAnchor { placement, object: built.el, client_data: None }));
+                }
+            }
+        }
+    }
+    // Anything no unit emitted (a member of a group that is itself
+    // unreachable, through a cycle or a missing parent) still stands.
+    for (idx, r) in rendered.iter().enumerate() {
+        if writer.emitted.insert(idx) {
+            items.push(CraftItem::Anchor(CraftAnchor { placement: r.placement.clone(), object: r.object.clone(), client_data: None }));
         }
     }
     let dr = CraftDrawing { items, attrs: Vec::new() };
     String::from_utf8_lossy(&dr.to_xml()).into_owned()
 }
-
 /// A shape's `a:ln`: colour, width, dash and connector/arrow heads.
 fn write_shape_line(s: &mut String, sh: &Shape, theme: &Theme) {
     let line_c = srgb(&sh.line, theme);

@@ -92,6 +92,7 @@ fn anchor_of(object: &CopiedObject) -> &Anchor {
         CopiedObject::Shape(shape) => &shape.anchor,
         CopiedObject::Slicer(slicer) => &slicer.anchor,
         CopiedObject::Control(control) => &control.anchor,
+        CopiedObject::Group(group) => &group.anchor,
     }
 }
 
@@ -175,6 +176,7 @@ fn payload_json(clip: &ObjectClipboard, token: &str) -> Option<String> {
             CopiedObject::Shape(shape) => json!({"kind": "shape", "shape": shape}),
             CopiedObject::Slicer(slicer) => json!({"kind": "slicer", "slicer": slicer}),
             CopiedObject::Control(control) => json!({"kind": "control", "control": control}),
+            CopiedObject::Group(group) => json!({"kind": "group", "group": group}),
         })
         .collect();
     serde_json::to_string(&json!({
@@ -526,6 +528,7 @@ fn render_svg(wb: &Workbook, sheet: usize, objects: &[CopiedObject], placed: &[R
                 let sub = slicer.selected.as_ref().map(|v| v.join(", "));
                 let _ = write!(out, "<g transform=\"translate({} {})\">{}</g>", num(x), num(y), labelled_svg(&label, sub.as_deref(), w, h));
             }
+            CopiedObject::Group(_) => {} // members render themselves
             CopiedObject::Control(control) => {
                 let (label, sub) = control_label(control);
                 let _ = write!(out, "<g transform=\"translate({} {})\">{}</g>", num(x), num(y), labelled_svg(&label, sub.as_deref(), w, h));
@@ -738,7 +741,7 @@ fn render_png(wb: &Workbook, sheet: usize, objects: &[CopiedObject], placed: &[R
                     radius: 0.0,
                 });
             }
-            CopiedObject::Image(_) => {}
+            CopiedObject::Image(_) | CopiedObject::Group(_) => {}
         }
     }
     let mut rgba = gridcraft_chart::rasterize(&prims, pw, ph, [0, 0, 0, 0]);
@@ -867,6 +870,14 @@ fn parse_object(entry: &Json, images_total: &mut usize) -> Result<CopiedObject, 
             }
             check_anchor(&control.anchor)?;
             CopiedObject::Control(control)
+        }
+        "group" => {
+            let group: gridcraft_model::ObjectGroup = serde_json::from_value(body.clone()).map_err(|_| "a copied group can't be read".to_string())?;
+            if group.members.len() > 4096 || group.name.len() > MAX_TEXT_BYTES {
+                return Err("a copied group can't be pasted".into());
+            }
+            check_anchor(&group.anchor)?;
+            CopiedObject::Group(group)
         }
         _ => return Err("the copied objects can't be read".into()),
     };

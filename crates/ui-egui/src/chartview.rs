@@ -965,31 +965,60 @@ pub fn selected_rotate(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option
 /// then slicers, charts, pictures and shapes (equations included), each from the top of its stack.
 /// Nothing is hit outside the cell area or while objects are hidden.
 pub fn hit(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(ObjRef, Rect)> {
+    let (o, r) = hit_raw(app, geo, sh, p)?;
+    // A hit on a grouped member selects the outermost group (Excel); a
+    // selected member itself stays selected. Stepping into the group is a
+    // click behaviour (see `hit_child`), so dragging a selected group
+    // still moves the whole group.
+    if sh.parent_group(o).is_none() || app.selected_objects.contains(&o) {
+        return Some((o, r));
+    }
+    let top = sh.top_group(o);
+    Some((top, object_rect(geo, sh, top).unwrap_or(r)))
+}
+
+/// The child of `parent` under `p`: clicking a member of an already
+/// selected group steps one level in and selects that child (Excel).
+pub fn hit_child(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2, parent: ObjRef) -> Option<ObjRef> {
+    let (o, _) = hit_raw(app, geo, sh, p)?;
+    let mut path = vec![o];
+    let mut cur = o;
+    while let Some(par) = sh.parent_group(cur) {
+        path.push(par);
+        cur = par;
+    }
+    path.reverse();
+    let i = path.iter().position(|x| *x == parent)?;
+    path.get(i + 1).copied()
+}
+
+fn hit_raw(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(ObjRef, Rect)> {
     if !geo.cells.contains(p) || app.session.active().is_some_and(|d| objects_hidden(&d.wb)) {
         return None;
     }
+    let grouped = |o: ObjRef, r: Rect| (o, r);
     for c in sh.controls.iter().rev() {
         let r = anchor_rect(geo, sh, &c.anchor);
         if r.contains(p) {
-            return Some((ObjRef::new(ObjKind::Control, c.id), r));
+            return Some(grouped(ObjRef::new(ObjKind::Control, c.id), r));
         }
     }
     for sl in sh.slicers.iter().rev() {
         let r = anchor_rect(geo, sh, &sl.anchor);
         if r.contains(p) {
-            return Some((ObjRef::new(ObjKind::Slicer, sl.id), r));
+            return Some(grouped(ObjRef::new(ObjKind::Slicer, sl.id), r));
         }
     }
     for ch in sh.charts.iter().rev() {
         let r = anchor_rect(geo, sh, &ch.anchor);
         if r.expand(4.0).contains(p) {
-            return Some((ObjRef::new(ObjKind::Chart, ch.id), r));
+            return Some(grouped(ObjRef::new(ObjKind::Chart, ch.id), r));
         }
     }
     for im in sh.images.iter().rev() {
         let r = anchor_rect(geo, sh, &im.anchor);
         if r.contains(p) {
-            return Some((ObjRef::new(ObjKind::Image, im.id), r));
+            return Some(grouped(ObjRef::new(ObjKind::Image, im.id), r));
         }
     }
     for s in sh.shapes.iter().rev() {
@@ -1026,7 +1055,7 @@ pub fn hit(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(ObjRef, Re
         };
         if hit {
             let kind = if s.kind == ShapeKind::Equation { ObjKind::Equation } else { ObjKind::Shape };
-            return Some((ObjRef::new(kind, s.id), r));
+            return Some(grouped(ObjRef::new(kind, s.id), r));
         }
     }
     None

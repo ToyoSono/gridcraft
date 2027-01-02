@@ -519,8 +519,9 @@ pub(super) fn shape_set_text(s: &mut Session, p: &Json) -> Result<Json> {
 /// objects are errors, so a stale id never succeeds silently.
 fn object_param(s: &Session, p: &Json, cmd: &str) -> Result<(usize, ObjRef)> {
     let id = u32_param(p, "id").ok_or_else(|| bad(cmd, "missing `id`"))?;
-    let kind =
-        str_param(p, "kind").and_then(ObjKind::parse).ok_or_else(|| bad(cmd, "kind must be chart, image, shape, slicer, equation or control"))?;
+    let kind = str_param(p, "kind")
+        .and_then(ObjKind::parse)
+        .ok_or_else(|| bad(cmd, "kind must be chart, image, shape, slicer, equation, control or group"))?;
     let d = s.doc()?;
     let sheet = d.wb.active_sheet();
     let o = ObjRef::new(kind, id);
@@ -542,7 +543,7 @@ fn objects_param(p: &Json, cmd: &str) -> Result<Vec<ObjRef>> {
             .get("kind")
             .and_then(Json::as_str)
             .and_then(ObjKind::parse)
-            .ok_or_else(|| bad(cmd, "kind must be chart, image, shape, slicer, equation or control"))?;
+            .ok_or_else(|| bad(cmd, "kind must be chart, image, shape, slicer, equation, control or group"))?;
         let id = v.get("id").and_then(Json::as_u64).and_then(|id| u32::try_from(id).ok()).ok_or_else(|| bad(cmd, "missing `id`"))?;
         Ok(ObjRef::new(kind, id))
     };
@@ -608,7 +609,22 @@ fn clone_objects(s: &Session, sheet: usize, refs: &[ObjRef], cmd: &str) -> Resul
     let d = s.doc()?;
     let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
     let mut out = Vec::with_capacity(refs.len());
+    // A group clones its descendants first, then itself (members by old id,
+    // remapped on insert), so paste/duplicate recreate the whole group.
+    let mut expanded: Vec<ObjRef> = Vec::new();
     for o in refs {
+        if o.kind == ObjKind::Group {
+            for d in sh.group_descendants(*o) {
+                if !expanded.contains(&d) {
+                    expanded.push(d);
+                }
+            }
+        }
+        if !expanded.contains(o) {
+            expanded.push(*o);
+        }
+    }
+    for o in &expanded {
         let copied = match o.kind {
             ObjKind::Chart => sh.charts.iter().find(|c| c.id == o.id).map(|c| CopiedObject::Chart {
                 chart: Box::new(c.clone()),
@@ -619,6 +635,7 @@ fn clone_objects(s: &Session, sheet: usize, refs: &[ObjRef], cmd: &str) -> Resul
             ObjKind::Equation => sh.shapes.iter().find(|c| c.id == o.id && c.kind == ShapeKind::Equation).map(|c| CopiedObject::Shape(c.clone())),
             ObjKind::Slicer => sh.slicers.iter().find(|c| c.id == o.id).map(|c| CopiedObject::Slicer(c.clone())),
             ObjKind::Control => sh.controls.iter().find(|c| c.id == o.id).map(|c| CopiedObject::Control(c.clone())),
+            ObjKind::Group => sh.groups.iter().find(|c| c.id == o.id).map(|c| CopiedObject::Group(c.clone())),
         };
         out.push(copied.ok_or_else(|| bad(cmd, "no such object"))?);
     }
@@ -810,6 +827,10 @@ fn insert_copies(
                 slicer.id = *id;
                 (ObjKind::Slicer, &mut slicer.anchor)
             }
+            CopiedObject::Group(group) => {
+                group.id = *id;
+                (ObjKind::Group, &mut group.anchor)
+            }
             CopiedObject::Control(control) => {
                 control.id = *id;
                 if let Some(crate::model::ControlAction::Macro { name, .. }) = &mut control.action
@@ -853,6 +874,50 @@ fn insert_copies(
             }
         }
     }
+    // Group members name the copied objects by their old ids; point them at the copies.
+    {
+        let id_map: Vec<(ObjRef, ObjRef)> = objects
+            .iter()
+            .zip(&made)
+            .map(|(o, new)| {
+                let old = match o {
+                    CopiedObject::Chart { chart, .. } => ObjRef::new(ObjKind::Chart, chart.id),
+                    CopiedObject::Image(i) => ObjRef::new(ObjKind::Image, i.id),
+                    CopiedObject::Shape(sh) => ObjRef::new(if sh.kind == ShapeKind::Equation { ObjKind::Equation } else { ObjKind::Shape }, sh.id),
+                    CopiedObject::Slicer(x) => ObjRef::new(ObjKind::Slicer, x.id),
+                    CopiedObject::Control(x) => ObjRef::new(ObjKind::Control, x.id),
+                    CopiedObject::Group(x) => ObjRef::new(ObjKind::Group, x.id),
+                };
+                (old, *new)
+            })
+            .collect();
+        for copy in copies.iter_mut() {
+            if let CopiedObject::Group(group) = copy {
+                group.members.retain_mut(|m| {
+                    match id_map.iter().find(|(old, _)| {
+                        old.id == m.id
+                            && (old.kind == m.kind
+                                || matches!((old.kind, m.kind), (ObjKind::Equation, ObjKind::Shape) | (ObjKind::Shape, ObjKind::Equation)))
+                    }) {
+                        Some((_, new)) => {
+                            *m = *new;
+                            true
+                        }
+                        None => false,
+                    }
+                });
+            }
+        }
+        // Only top-level copies are reported (group members ride along).
+        let member_ids: Vec<u32> = copies
+            .iter()
+            .flat_map(|c| match c {
+                CopiedObject::Group(g) => g.members.iter().map(|m| m.id).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect();
+        made.retain(|o| !member_ids.contains(&o.id));
+    }
     edit(s, |cx| {
         cx.wb.macros.extend(installs);
         let sh = cx.sheet_mut(sheet)?;
@@ -876,9 +941,15 @@ fn insert_copies(
                 CopiedObject::Shape(shape) => sh.shapes.push(shape),
                 CopiedObject::Slicer(slicer) => sh.slicers.push(slicer),
                 CopiedObject::Control(control) => sh.controls.push(control),
+                CopiedObject::Group(group) => {
+                    if group.members.len() >= 2 {
+                        sh.groups.push(group);
+                    }
+                }
             }
         }
         sh.sync_connectors();
+        sh.sync_groups();
         Ok(())
     })?;
     Ok(made)
@@ -910,6 +981,7 @@ pub(super) fn copy_objects(s: &mut Session, p: &Json) -> Result<Json> {
             for o in &refs {
                 sh.remove_object(*o);
             }
+            sh.prune_groups();
             sh.sync_connectors();
             Ok(())
         })?;
@@ -1196,6 +1268,7 @@ pub(super) fn delete_object(s: &mut Session, p: &Json) -> Result<Json> {
         for o in &refs {
             sh.remove_object(*o);
         }
+        sh.prune_groups();
         sh.sync_connectors();
         // The single-object reply keeps its shape and the reference as
         // supplied — an equation deleted through its `shape` alias
@@ -1317,9 +1390,27 @@ pub(super) fn move_object(s: &mut Session, p: &Json) -> Result<Json> {
             let sh = cx.sheet_mut(sheet)?;
             let before: AnchorBoxes = moves
                 .iter()
-                .filter_map(|(o, ..)| sh.shapes.iter().find(|x| x.id == o.id && x.is_connector()).map(|x| (x.id, sh.anchor_box(&x.anchor))))
+                .flat_map(|(o, ..)| std::iter::once(*o).chain(sh.group_descendants(*o)))
+                .filter_map(|o| sh.shapes.iter().find(|x| x.id == o.id && x.is_connector()).map(|x| (x.id, sh.anchor_box(&x.anchor))))
                 .collect();
             for (o, at, dx, dy) in &moves {
+                if o.kind == ObjKind::Group {
+                    let Some(a0) = sh.object_anchor(*o) else { return Err(bad("object.move", "no such object")) };
+                    let old = sh.anchor_box(&a0);
+                    let mut na = a0;
+                    if let Some(at) = at {
+                        na.cell = *at;
+                    }
+                    if let Some(v) = dx {
+                        na.dx = v.clamp(-MAX_OBJECT_OFFSET, MAX_OBJECT_OFFSET) as f32;
+                    }
+                    if let Some(v) = dy {
+                        na.dy = v.clamp(-MAX_OBJECT_OFFSET, MAX_OBJECT_OFFSET) as f32;
+                    }
+                    let nb = sh.anchor_box(&na);
+                    sh.transform_group(o.id, old, (nb.0, nb.1, old.2, old.3));
+                    continue;
+                }
                 let Some(a) = sh.object_anchor_mut(*o) else { return Err(bad("object.move", "no such object")) };
                 if let Some(at) = at {
                     a.cell = *at;
@@ -1331,9 +1422,11 @@ pub(super) fn move_object(s: &mut Session, p: &Json) -> Result<Json> {
                     a.dy = v.clamp(-MAX_OBJECT_OFFSET, MAX_OBJECT_OFFSET) as f32;
                 }
             }
-            let moved: Vec<u32> = moves.iter().map(|m| m.0.id).collect();
+            let moved: Vec<u32> =
+                moves.iter().flat_map(|m| std::iter::once(m.0.id).chain(sh.group_descendants(m.0).into_iter().map(|d| d.id))).collect();
             transform_moved_connectors(sh, &moved, &before);
             sh.sync_connectors();
+            sh.sync_groups();
             Ok(Json::Null)
         });
     }
@@ -1350,6 +1443,30 @@ pub(super) fn move_object(s: &mut Session, p: &Json) -> Result<Json> {
         }
     }
     edit(s, |cx| {
+        if o.kind == ObjKind::Group {
+            let sh = cx.sheet_mut(sheet)?;
+            let a0 = sh.object_anchor(o).ok_or_else(|| bad("object.move", "no such object"))?;
+            let old = sh.anchor_box(&a0);
+            let mut na = a0;
+            if let Some(at) = at {
+                na.cell = at;
+            }
+            if let Some(v) = f64_param(p, "dx") {
+                na.dx = v.clamp(-MAX_OBJECT_OFFSET, MAX_OBJECT_OFFSET) as f32;
+            }
+            if let Some(v) = f64_param(p, "dy") {
+                na.dy = v.clamp(-MAX_OBJECT_OFFSET, MAX_OBJECT_OFFSET) as f32;
+            }
+            if let Some(v) = f64_param(p, "width") {
+                na.width = v.clamp(1.0, size_cap(na.width)) as f32;
+            }
+            if let Some(v) = f64_param(p, "height") {
+                na.height = v.clamp(0.0, size_cap(na.height)) as f32;
+            }
+            let nb = sh.anchor_box(&na);
+            sh.transform_group(o.id, old, nb);
+            return Ok(Json::Null);
+        }
         let before: AnchorBoxes = {
             let sh = cx.sheet_mut(sheet)?;
             sh.shapes.iter().find(|x| x.id == o.id && x.is_connector()).map(|x| vec![(x.id, sh.anchor_box(&x.anchor))]).unwrap_or_default()
@@ -1377,7 +1494,84 @@ pub(super) fn move_object(s: &mut Session, p: &Json) -> Result<Json> {
         }
         transform_moved_connectors(cx.sheet_mut(sheet)?, &[o.id], &before);
         cx.sheet_mut(sheet)?.sync_connectors();
+        cx.sheet_mut(sheet)?.sync_groups();
         Ok(Json::Null)
+    })
+}
+
+/// `object.group`: groups the named objects (two or more, not already in a
+/// group together at this level) into one group, as Excel's Group. Members
+/// keep absolute positions; the group anchor is their bounding box.
+pub(super) fn group_objects(s: &mut Session, p: &Json) -> Result<Json> {
+    let refs = objects_param(p, "object.group")?;
+    let (sheet, refs) = check_objects(s, &refs, "object.group")?;
+    if refs.len() < 2 {
+        return Err(bad("object.group", "select at least two objects to group"));
+    }
+    {
+        let d = s.doc()?;
+        let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
+        if sh.is_protected() {
+            return Err(EngineError::Other(PROTECTED.into()));
+        }
+        // Only top-level objects group: a member of another group must be
+        // ungrouped first (Excel groups the selection as shown).
+        let parents: Vec<Option<ObjRef>> = refs.iter().map(|o| sh.parent_group(*o)).collect();
+        if parents.iter().any(|p| p.is_some()) && !parents.iter().all(|p| *p == parents[0]) {
+            return Err(bad("object.group", "objects from different groups can't be grouped together; ungroup first"));
+        }
+        // All in one parent group: a nested subgroup (handled on insert).
+    }
+    let id = s.next_object_id();
+    edit(s, |cx| {
+        let sh = cx.sheet_mut(sheet)?;
+        let b = sh.objects_box(&refs).ok_or_else(|| bad("object.group", "no such object"))?;
+        let mut anchor = gridcraft_model::Anchor::default();
+        sh.set_anchor_box(&mut anchor, b);
+        // Subgrouping inside a parent: the parent swaps the members for the new group.
+        if let Some(parent) = sh.parent_group(refs[0]) {
+            if let Some(pg) = sh.groups.iter_mut().find(|g| g.id == parent.id) {
+                let pos = pg.members.iter().position(|m| refs.contains(m)).unwrap_or(pg.members.len());
+                pg.members.retain(|m| !refs.contains(m));
+                pg.members.insert(pos.min(pg.members.len()), ObjRef::new(ObjKind::Group, id));
+            }
+        }
+        sh.groups.push(gridcraft_model::ObjectGroup { id, anchor, name: String::new(), members: refs.clone() });
+        sh.sync_groups();
+        Ok(json!({"objects": [ObjRef::new(ObjKind::Group, id)]}))
+    })
+}
+
+/// `object.ungroup`: dissolves the named group(s); members stay where they are
+/// and become the selection. Nested groups inside stay grouped.
+pub(super) fn ungroup_objects(s: &mut Session, p: &Json) -> Result<Json> {
+    let refs = objects_param(p, "object.ungroup")?;
+    let (sheet, refs) = check_objects(s, &refs, "object.ungroup")?;
+    if refs.iter().any(|o| o.kind != ObjKind::Group) {
+        return Err(bad("object.ungroup", "only a group can be ungrouped"));
+    }
+    edit(s, |cx| {
+        let sh = cx.sheet_mut(sheet)?;
+        let mut members: Vec<ObjRef> = Vec::new();
+        for o in &refs {
+            if let Some(g) = sh.groups.iter().find(|g| g.id == o.id) {
+                members.extend(g.members.iter().copied());
+            }
+        }
+        // A parent group takes the freed members in the dissolved group's place.
+        for o in &refs {
+            if let Some(parent) = sh.parent_group(*o) {
+                let freed: Vec<ObjRef> = sh.groups.iter().find(|g| g.id == o.id).map(|g| g.members.clone()).unwrap_or_default();
+                if let Some(pg) = sh.groups.iter_mut().find(|g| g.id == parent.id) {
+                    if let Some(pos) = pg.members.iter().position(|m| m == o) {
+                        pg.members.splice(pos..=pos, freed);
+                    }
+                }
+            }
+        }
+        sh.groups.retain(|g| !refs.iter().any(|o| o.id == g.id));
+        sh.sync_groups();
+        Ok(json!({"objects": members}))
     })
 }
 
@@ -1446,10 +1640,50 @@ fn format_color(p: &Json, key: &str) -> Result<Option<FormatColor>> {
 /// named. Only the properties named change; a property an object cannot take (fill on a
 /// picture, alt text on a shape, rotation on a picture) is an error for the whole command,
 /// so nothing is half-formatted.
+/// A single group's own size/position/name from `object.format`: the box
+/// change scales/translates every descendant (see `Sheet::transform_group`).
+fn apply_group_box_change(
+    sh: &mut crate::model::Sheet,
+    (g, gw, gh, gx, gy, gname): &(ObjRef, Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<String>),
+) -> Result<()> {
+    if let Some(n) = gname
+        && let Some(gr) = sh.groups.iter_mut().find(|v| v.id == g.id)
+    {
+        gr.name = n.trim().to_string();
+    }
+    if gw.is_some() || gh.is_some() || gx.is_some() || gy.is_some() {
+        let a0 = sh.object_anchor(*g).ok_or_else(|| bad("object.format", "no such object"))?;
+        let old = sh.anchor_box(&a0);
+        let nb = (gx.map_or(old.0, |v| v as f32), gy.map_or(old.1, |v| v as f32), gw.map_or(old.2, |v| v as f32), gh.map_or(old.3, |v| v as f32));
+        sh.transform_group(g.id, old, nb);
+    }
+    Ok(())
+}
+
 pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
     use gridcraft_model::{ShapeTextAlign, ShapeTextAnchor};
     let refs = objects_param(p, "object.format")?;
     let (sheet, refs) = check_objects(s, &refs, "object.format")?;
+    // A group formats as Excel does: size/position/name act on the group
+    // (children scale), fill/line/font act on every descendant shape/picture.
+    let group_ref: Option<ObjRef> = if refs.len() == 1 && refs[0].kind == ObjKind::Group { Some(refs[0]) } else { None };
+    let refs: Vec<ObjRef> = {
+        let d = s.doc()?;
+        let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
+        let mut out: Vec<ObjRef> = Vec::new();
+        for o in &refs {
+            if o.kind == ObjKind::Group {
+                for dsc in sh.group_descendants(*o) {
+                    if dsc.kind != ObjKind::Group && !out.contains(&dsc) {
+                        out.push(dsc);
+                    }
+                }
+            } else if !out.contains(o) {
+                out.push(*o);
+            }
+        }
+        out
+    };
     let d = s.doc()?;
     let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
     if sh.is_protected() {
@@ -1466,10 +1700,10 @@ pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
                 .ok_or_else(|| bad("object.format", format!("`{key}` must be a number from {lo} to {hi}"))),
         }
     };
-    let width = num("width", 0.1, 100_000.0)?;
-    let height = num("height", 0.0, 100_000.0)?;
-    let x = num("x", 0.0, 10_000_000.0)?;
-    let y = num("y", 0.0, 10_000_000.0)?;
+    let mut width = num("width", 0.1, 100_000.0)?;
+    let mut height = num("height", 0.0, 100_000.0)?;
+    let mut x = num("x", 0.0, 10_000_000.0)?;
+    let mut y = num("y", 0.0, 10_000_000.0)?;
     let rotation = num("rotation", -3600.0, 3600.0)?;
     let line_width = match p.get("lineWidthPt") {
         None => None,
@@ -1498,7 +1732,7 @@ pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
             Some(_) => Err(bad("object.format", format!("`{key}` must be a string of at most {max} characters"))),
         }
     };
-    let name = text("name", 255)?;
+    let mut name = text("name", 255)?;
     let alt = text("alt", 32_767)?;
     let font = text("font", 255)?;
     let bold = bool_param(p, "bold");
@@ -1651,8 +1885,20 @@ pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
     } else {
         Vec::new()
     };
+    // Group size/position/name are consumed by the group itself below.
+    let group_box_change = group_ref.map(|g| (g, width, height, x, y, name.clone()));
+    if group_ref.is_some() {
+        width = None;
+        height = None;
+        x = None;
+        y = None;
+        name = None;
+    }
     edit(s, |cx| {
         let sh = cx.sheet_mut(sheet)?;
+        if let Some(change) = &group_box_change {
+            apply_group_box_change(sh, change)?;
+        }
         let before: AnchorBoxes = refs
             .iter()
             .filter_map(|o| sh.shapes.iter().find(|x| x.id == o.id && x.is_connector()).map(|x| (x.id, sh.anchor_box(&x.anchor))))
@@ -1772,7 +2018,8 @@ pub(super) fn format_objects(s: &mut Session, p: &Json) -> Result<Json> {
             }
         }
         sh.sync_connectors();
-        Ok(json!({"objects": refs}))
+        sh.sync_groups();
+        Ok(json!({"objects": group_ref.map(|g| vec![g]).unwrap_or_else(|| refs.clone())}))
     })
 }
 

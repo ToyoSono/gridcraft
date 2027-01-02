@@ -50,13 +50,18 @@ fn validate_shape_obj(obj: &El) -> Option<&El> {
     Some(sp)
 }
 
-fn validate_xfrm(sp: &El, anchor: &Anchor) -> Option<()> {
+fn validate_xfrm(sp: &El, anchor: &Anchor, grouped: bool) -> Option<()> {
     let xf = one(sp, "xfrm")?;
     if !xf.attrs.is_empty() || !only_children(xf, &["off", "ext"]) {
         return None;
     }
     let off = one(xf, "off")?;
-    if off.attr_i64("x")? != 0 || off.attr_i64("y")? != 0 {
+    // Inside a group the transform is in the group's child space (the
+    // sheet position for the identity child space the writer emits), and
+    // the anchor already holds the mapped sheet box, so the offset and
+    // extent need not match the anchor; the path points scale by the
+    // anchor either way.
+    if !grouped && (off.attr_i64("x")? != 0 || off.attr_i64("y")? != 0) {
         return None;
     }
     let ext = one(xf, "ext")?;
@@ -65,10 +70,12 @@ fn validate_xfrm(sp: &El, anchor: &Anchor) -> Option<()> {
     if ew <= 0 || eh <= 0 || anchor.width <= 0.0 || anchor.height <= 0.0 || !bounded(anchor.width as f64) || !bounded(anchor.height as f64) {
         return None;
     }
-    let same_extent =
-        |emu: i64, extent: f32| (emu as f64 / EMU_PER_PX - extent as f64).abs() <= 0.001_f64.max(extent as f64 * f32::EPSILON as f64 * 2.0);
-    if !same_extent(ew, anchor.width) || !same_extent(eh, anchor.height) {
-        return None;
+    if !grouped {
+        let same_extent =
+            |emu: i64, extent: f32| (emu as f64 / EMU_PER_PX - extent as f64).abs() <= 0.001_f64.max(extent as f64 * f32::EPSILON as f64 * 2.0);
+        if !same_extent(ew, anchor.width) || !same_extent(eh, anchor.height) {
+            return None;
+        }
     }
     Some(())
 }
@@ -173,9 +180,9 @@ fn parse_points(path: &El, anchor: &Anchor, w: i64, h: i64) -> Option<String> {
 
 /// Do not partially import a path: losing a curve, subpath, transform or line effect changes
 /// the drawing. Accept only the explicit subset emitted below, including its line styling.
-pub(super) fn read(obj: &El, anchor: Anchor) -> Option<Shape> {
+pub(super) fn read(obj: &El, anchor: Anchor, grouped: bool) -> Option<Shape> {
     let sp = validate_shape_obj(obj)?;
-    validate_xfrm(sp, &anchor)?;
+    validate_xfrm(sp, &anchor, grouped)?;
     let (path, w, h) = validate_cust_geom(sp)?;
     let (width, line) = validate_line(sp)?;
     let text = parse_points(path, &anchor, w, h)?;

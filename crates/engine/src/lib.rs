@@ -338,6 +338,7 @@ pub enum CopiedObject {
     Shape(model::Shape),
     Slicer(model::Slicer),
     Control(model::FormControl),
+    Group(model::ObjectGroup),
 }
 
 /// The object clipboard: floating objects copied or cut with `object.copy`, pasted with
@@ -752,6 +753,7 @@ impl DocState {
                     .chain(sh.tables.iter().map(|o| o.id))
                     .chain(sh.slicers.iter().map(|o| o.id))
                     .chain(sh.controls.iter().map(|o| o.id))
+                    .chain(sh.groups.iter().map(|o| o.id))
             })
             .collect();
         self.wb
@@ -1123,6 +1125,7 @@ pub(crate) fn clip_originals(clip: &ObjectClipboard) -> Vec<model::ObjRef> {
             }
             CopiedObject::Slicer(slicer) => model::ObjRef::new(model::ObjKind::Slicer, slicer.id),
             CopiedObject::Control(control) => model::ObjRef::new(model::ObjKind::Control, control.id),
+            CopiedObject::Group(group) => model::ObjRef::new(model::ObjKind::Group, group.id),
         })
         .collect()
 }
@@ -1327,6 +1330,7 @@ impl Session {
                     }
                     model::ObjKind::Slicer => sh.slicers.iter().find(|c| c.id == o.id).map(|c| CopiedObject::Slicer(c.clone())),
                     model::ObjKind::Control => sh.controls.iter().find(|c| c.id == o.id).map(|c| CopiedObject::Control(c.clone())),
+                    model::ObjKind::Group => sh.groups.iter().find(|c| c.id == o.id).map(|c| CopiedObject::Group(c.clone())),
                 });
                 found.or_else(|| clip.objects.get(i).cloned())
             })
@@ -1401,6 +1405,9 @@ impl Session {
                                 && c.locked == control.locked
                         })
                         .map(|c| model::ObjRef::new(model::ObjKind::Control, c.id)),
+                ),
+                CopiedObject::Group(group) => refs.extend(
+                    sh.groups.iter().filter(|c| c.members.len() == group.members.len()).map(|c| model::ObjRef::new(model::ObjKind::Group, c.id)),
                 ),
             }
         }

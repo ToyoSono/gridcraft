@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::cell::{Cell, CellPicture};
 use crate::features::{
-    Anchor, AutoFilter, Chart, Comment, CondFormat, FormControl, Hyperlink, Image, LineInfo, ObjKind, ObjRef, PivotTable, PrintSettings, Shape,
-    ShapeKind, SheetProtection, Slicer, Sparkline, Table, Validation,
+    Anchor, AutoFilter, Chart, Comment, CondFormat, FormControl, Hyperlink, Image, LineInfo, ObjKind, ObjRef, ObjectGroup, PivotTable, PrintSettings,
+    Shape, ShapeKind, SheetProtection, Slicer, Sparkline, Table, Validation,
 };
 use crate::store::CellStore;
 use crate::style::{Color, StyleId};
@@ -210,6 +210,9 @@ pub struct Sheet {
     /// take clicks first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controls: Vec<FormControl>,
+    /// Groups of floating objects (Excel's Group); members stay in their own lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<ObjectGroup>,
     /// PivotTables whose output lives on this sheet.
     #[serde(default)]
     pub pivots: Vec<PivotTable>,
@@ -289,6 +292,7 @@ impl Sheet {
             sparklines: vec![],
             slicers: vec![],
             controls: vec![],
+            groups: vec![],
             pivots: vec![],
             protection: None,
             edit_ranges: vec![],
@@ -364,6 +368,8 @@ impl Sheet {
             ObjKind::Slicer
         } else if self.controls.iter().any(|o| o.id == id) {
             ObjKind::Control
+        } else if self.groups.iter().any(|o| o.id == id) {
+            ObjKind::Group
         } else {
             return None;
         };
@@ -385,6 +391,7 @@ impl Sheet {
             ObjKind::Slicer => self.slicers.iter().find(|c| c.id == o.id).map(|c| c.anchor),
             ObjKind::Equation => self.shapes.iter().find(|c| c.id == o.id && c.kind == ShapeKind::Equation).map(|c| c.anchor),
             ObjKind::Control => self.controls.iter().find(|c| c.id == o.id).map(|c| c.anchor),
+            ObjKind::Group => self.groups.iter().find(|c| c.id == o.id).map(|c| c.anchor),
         }
     }
 
@@ -396,6 +403,7 @@ impl Sheet {
             ObjKind::Slicer => self.slicers.iter_mut().find(|c| c.id == o.id).map(|c| &mut c.anchor),
             ObjKind::Equation => self.shapes.iter_mut().find(|c| c.id == o.id && c.kind == ShapeKind::Equation).map(|c| &mut c.anchor),
             ObjKind::Control => self.controls.iter_mut().find(|c| c.id == o.id).map(|c| &mut c.anchor),
+            ObjKind::Group => self.groups.iter_mut().find(|c| c.id == o.id).map(|c| &mut c.anchor),
         }
     }
 
@@ -413,9 +421,173 @@ impl Sheet {
             ObjKind::Slicer => take(&mut self.slicers, |c| c.id == o.id),
             ObjKind::Equation => take(&mut self.shapes, |c| c.id == o.id && c.kind == ShapeKind::Equation),
             ObjKind::Control => take(&mut self.controls, |c| c.id == o.id),
+            ObjKind::Group => {
+                let Some(g) = self.groups.iter().find(|c| c.id == o.id).cloned() else { return false };
+                for m in &g.members {
+                    self.remove_object(*m);
+                }
+                take(&mut self.groups, |c| c.id == o.id)
+            }
         }
     }
 
+    /// The group directly containing `o`, if any.
+    pub fn parent_group(&self, o: ObjRef) -> Option<ObjRef> {
+        self.groups.iter().find(|g| g.members.contains(&o)).map(|g| ObjRef::new(ObjKind::Group, g.id))
+    }
+    /// The outermost group containing `o` (itself when it is a top-level group).
+    pub fn top_group(&self, o: ObjRef) -> ObjRef {
+        let mut cur = o;
+        while let Some(p) = self.parent_group(cur) {
+            cur = p;
+        }
+        cur
+    }
+    /// Every descendant of a group (not the group itself), depth-first; empty for non-groups.
+    pub fn group_descendants(&self, o: ObjRef) -> Vec<ObjRef> {
+        let mut out = Vec::new();
+        if o.kind == ObjKind::Group {
+            self.collect_descendants(o.id, &mut out, 0);
+        }
+        out
+    }
+    fn collect_descendants(&self, gid: u32, out: &mut Vec<ObjRef>, depth: usize) {
+        if depth > 32 {
+            return;
+        }
+        if let Some(g) = self.groups.iter().find(|g| g.id == gid) {
+            for m in &g.members {
+                if !out.contains(m) {
+                    out.push(*m);
+                    if m.kind == ObjKind::Group {
+                        self.collect_descendants(m.id, out, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+    /// Bounding box (sheet points) of the named objects, connectors by route box.
+    pub fn objects_box(&self, refs: &[ObjRef]) -> Option<(f32, f32, f32, f32)> {
+        let mut b: Option<(f32, f32, f32, f32)> = None;
+        for o in refs {
+            let a = self.object_anchor(*o)?;
+            let (x, y, w, h) = self.anchor_box(&a);
+            b = Some(match b {
+                None => (x, y, x + w, y + h),
+                Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h)),
+            });
+        }
+        b.map(|(x0, y0, x1, y1)| (x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)))
+    }
+    /// Recomputes every group's anchor as its members' bounding box, innermost first.
+    pub fn sync_groups(&mut self) {
+        for _ in 0..self.groups.len().max(1) {
+            let mut changed = false;
+            for i in 0..self.groups.len() {
+                let members = self.groups[i].members.clone();
+                if let Some(b) = self.objects_box(&members) {
+                    let mut a = self.groups[i].anchor;
+                    let old = self.anchor_box(&a);
+                    if (old.0 - b.0).abs() > 0.01 || (old.1 - b.1).abs() > 0.01 || (old.2 - b.2).abs() > 0.01 || (old.3 - b.3).abs() > 0.01 {
+                        self.set_anchor_box(&mut a, b);
+                        self.groups[i].anchor = a;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    /// Drops group members that no longer exist; a group left with fewer
+    /// than two members dissolves (its remaining member stays, ungrouped),
+    /// and parents lose the dissolved group.
+    pub fn prune_groups(&mut self) {
+        loop {
+            let mut changed = false;
+            for i in 0..self.groups.len() {
+                let before = self.groups[i].members.len();
+                let members = self.groups[i].members.clone();
+                let alive: Vec<ObjRef> = members.iter().copied().filter(|m| self.has_object(*m)).collect();
+                self.groups[i].members.retain(|m| alive.contains(m));
+                // dedupe
+                let mut seen = Vec::new();
+                self.groups[i].members.retain(|m| {
+                    if seen.contains(m) {
+                        false
+                    } else {
+                        seen.push(*m);
+                        true
+                    }
+                });
+                if self.groups[i].members.len() != before {
+                    changed = true;
+                }
+            }
+            let dead: Vec<u32> = self.groups.iter().filter(|g| g.members.len() < 2).map(|g| g.id).collect();
+            if !dead.is_empty() {
+                changed = true;
+                self.groups.retain(|g| !dead.contains(&g.id));
+                for g in &mut self.groups {
+                    g.members.retain(|m| !(m.kind == ObjKind::Group && dead.contains(&m.id)));
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.sync_groups();
+    }
+    /// Transforms every descendant of group `gid` from box `old` to box `new`
+    /// (move and/or scale), then resyncs group anchors and connectors.
+    pub fn transform_group(&mut self, gid: u32, old: (f32, f32, f32, f32), new: (f32, f32, f32, f32)) {
+        let sx = if old.2 > 0.01 { new.2 / old.2 } else { 1.0 };
+        let sy = if old.3 > 0.01 { new.3 / old.3 } else { 1.0 };
+        let desc = self.group_descendants(ObjRef::new(ObjKind::Group, gid));
+        // Connector stored points scale/translate with their box via sync after anchor change;
+        // shift waypoints/routes here so routes follow the group.
+        for o in &desc {
+            if o.kind == ObjKind::Group {
+                continue;
+            }
+            let Some(a) = self.object_anchor(*o) else { continue };
+            let (x, y, w, h) = self.anchor_box(&a);
+            let nb = (new.0 + (x - old.0) * sx, new.1 + (y - old.1) * sy, (w * sx).max(0.0), (h * sy).max(0.0));
+            let mut na = a;
+            self.set_anchor_box(&mut na, nb);
+            if let Some(am) = self.object_anchor_mut(*o) {
+                *am = na;
+            }
+            if o.kind == ObjKind::Shape
+                && let Some(sh) = self.shapes.iter_mut().find(|s| s.id == o.id)
+                && let Some(c) = &mut sh.format.connector
+            {
+                let map = |q: (f32, f32)| (new.0 + (q.0 - old.0) * sx, new.1 + (q.1 - old.1) * sy);
+                for q in c.waypoints.iter_mut().chain(c.route.iter_mut()) {
+                    *q = map(*q);
+                }
+                if let Some(q) = &mut c.start_pt {
+                    *q = map(*q);
+                }
+                if let Some(q) = &mut c.end_pt {
+                    *q = map(*q);
+                }
+                if let Some(rb) = &mut c.route_box {
+                    *rb = (new.0 + (rb.0 - old.0) * sx, new.1 + (rb.1 - old.1) * sy, rb.2 * sx, rb.3 * sy);
+                }
+            }
+        }
+        if let Some(mut a) = self.groups.iter().find(|g| g.id == gid).map(|g| g.anchor) {
+            self.set_anchor_box(&mut a, new);
+            if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) {
+                g.anchor = a;
+            }
+        }
+        self.sync_groups();
+        self.sync_connectors();
+        self.sync_groups();
+    }
     /// Every floating object's anchor in a fixed order (charts, images, shapes, slicers, controls)
     /// that [`Sheet::object_anchors_mut`] repeats, so a pass can compute new anchors from the old
     /// ones and write them back in step.
@@ -427,6 +599,7 @@ impl Sheet {
             .chain(self.shapes.iter().map(|o| &o.anchor))
             .chain(self.slicers.iter().map(|o| &o.anchor))
             .chain(self.controls.iter().map(|o| &o.anchor))
+            .chain(self.groups.iter().map(|o| &o.anchor))
     }
 
     pub fn object_anchors_mut(&mut self) -> impl Iterator<Item = &mut Anchor> {
@@ -437,6 +610,7 @@ impl Sheet {
             .chain(self.shapes.iter_mut().map(|o| &mut o.anchor))
             .chain(self.slicers.iter_mut().map(|o| &mut o.anchor))
             .chain(self.controls.iter_mut().map(|o| &mut o.anchor))
+            .chain(self.groups.iter_mut().map(|o| &mut o.anchor))
     }
     /// An anchor's box in sheet points: (x, y, width, height).
     pub fn anchor_box(&self, a: &Anchor) -> (f32, f32, f32, f32) {
@@ -1300,6 +1474,7 @@ mod tests {
                 s.slicers.push(Slicer { id, table: String::new(), column: String::new(), caption: String::new(), anchor, selected: None, columns: 1 })
             }
             ObjKind::Control => s.controls.push(FormControl { id, anchor, ..Default::default() }),
+            ObjKind::Group => s.groups.push(crate::features::ObjectGroup { id, anchor, name: String::new(), members: vec![] }),
         }
     }
 
@@ -1325,11 +1500,13 @@ mod tests {
             (ObjKind::Shape, 12),
             (ObjKind::Equation, 8),
             (ObjKind::Control, 15),
+            (ObjKind::Group, 17),
+            (ObjKind::Group, 19),
         ];
         for &(kind, id) in &inserted {
             push_object(&mut s, kind, id, Anchor { cell: CellRef::new(id, 0), ..Default::default() });
         }
-        let per_kind = s.charts.len() + s.images.len() + s.shapes.len() + s.slicers.len() + s.controls.len();
+        let per_kind = s.charts.len() + s.images.len() + s.shapes.len() + s.slicers.len() + s.controls.len() + s.groups.len();
         assert_eq!(per_kind, inserted.len());
         assert_eq!(s.object_anchors().count(), per_kind, "object_anchors visits every collection");
         assert_eq!(s.object_anchors_mut().count(), per_kind, "object_anchors_mut visits every collection");
@@ -1343,7 +1520,7 @@ mod tests {
         // The sequence is the documented one (charts, images, shapes, slicers, controls, each in
         // insertion order; equations are shapes) and every object appears in it once.
         let collection = |k: ObjKind| if k == ObjKind::Equation { ObjKind::Shape } else { k };
-        let documented: Vec<u32> = [ObjKind::Chart, ObjKind::Image, ObjKind::Shape, ObjKind::Slicer, ObjKind::Control]
+        let documented: Vec<u32> = [ObjKind::Chart, ObjKind::Image, ObjKind::Shape, ObjKind::Slicer, ObjKind::Control, ObjKind::Group]
             .iter()
             .flat_map(|&k| inserted.iter().filter(move |(kind, _)| collection(*kind) == k).map(|&(_, id)| id))
             .collect();
