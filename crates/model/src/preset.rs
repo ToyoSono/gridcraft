@@ -507,15 +507,29 @@ fn circular_arrow_subpaths(name: &str, adj: &[f64], aspect: f32) -> Vec<Poly> {
     vec![map(&p, |(x, y)| (x / w, y / h))]
 }
 
-/// Moon: crescent between two ellipses centred on the right edge —
-/// the outer touching the left site and both right corners (the
-/// tips), the inner meeting the same tips with its innermost point
-/// at adj (default 0.5) of the short side from the left.
+/// Moon: crescent whose outer ellipse touches the left site and both
+/// right corners (the tips), with its innermost point at adj
+/// (default 0.5) of the short side from the left. The inner arc is a
+/// pair of cubics rather than a second right-edge ellipse: that
+/// ellipse meets the tips tangentially, so on a wide box the crescent
+/// trails into long needle-thin tails, where Excel's tips are short
+/// and blunt. The cubics leave each tip at an angle and reach the
+/// inner point with a vertical tangent, keeping every site on the
+/// outline.
 fn moon_subpaths(adj: &[f64], aspect: f32) -> Vec<Poly> {
     let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
     let inner_x = (adj_at(adj, 0, 0.5).clamp(0.02, 0.98) * aspect.min(1.0) / aspect).clamp(0.01, 0.99);
-    let outer = arc(1.0, 0.5, 1.0, 0.5, -std::f32::consts::FRAC_PI_2, -1.5 * std::f32::consts::PI, 48);
-    vec![join(outer, arc(1.0, 0.5, 1.0 - inner_x, 0.5, std::f32::consts::FRAC_PI_2, 1.5 * std::f32::consts::PI, 48))]
+    // Physical coordinates (height 1, width `aspect`) so the tip
+    // angle does not flatten as the box widens; x is normalised back
+    // at the end.
+    let w = aspect;
+    let inner = inner_x * w;
+    let d = w - inner;
+    let outer = arc(w, 0.5, w, 0.5, -std::f32::consts::FRAC_PI_2, -1.5 * std::f32::consts::PI, 48);
+    let lower = cubic((w, 1.0), (w - 0.30 * d, 0.80), (inner, 0.78), (inner, 0.5), 24);
+    let upper = cubic((inner, 0.5), (inner, 0.22), (w - 0.30 * d, 0.20), (w, 0.0), 24);
+    let p = join(join(outer, lower), upper);
+    vec![map(&p, |(x, y)| (x / w, y))]
 }
 
 /// Swoosh arrow: a slender sweeping band from the bottom-left tail
@@ -1688,6 +1702,14 @@ pub fn connection_sites_aspect(name: &str, adj: &[f64], aspect: f32) -> Vec<Conn
         }
         "can" => {
             v[0].pos.1 = a(0, 0.25).clamp(0.0, 0.5);
+        }
+        "flowChartMagneticDrum" => {
+            // Inner site on the right face's leftmost point: the face
+            // is adj (default 1/3) of the short side wide, so on a
+            // wide box it sits right of the square table's 2/3.
+            let (sx, _) = ss_factors(aspect);
+            let rx = (a(0, 1.0 / 3.0).clamp(0.02, 0.98) / 2.0 * sx).min(0.49);
+            v[3].pos.0 = 1.0 - 2.0 * rx;
         }
         "curvedRightArrow" | "curvedLeftArrow" | "curvedUpArrow" | "curvedDownArrow" => {
             // Sites follow the elliptical loop at any aspect: head
