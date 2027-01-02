@@ -566,9 +566,12 @@ pub(super) fn object_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
             }
         });
     });
+    // The Align submenu is an egui popup outside this menu's rect: pressing
+    // one of its items must not dismiss the menu before the click completes.
     if close
         || crate::framework::escape_pressed(ui.ctx())
         || (ui.input(|i| i.pointer.any_pressed())
+            && !egui::Popup::is_any_open(ui.ctx())
             && !resp.response.contains_pointer()
             && !resp.response.hovered()
             && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| !resp.response.rect.contains(p)))
