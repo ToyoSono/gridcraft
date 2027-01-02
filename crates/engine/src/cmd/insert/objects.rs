@@ -188,7 +188,14 @@ pub(super) fn insert_shape(s: &mut Session, p: &Json) -> Result<Json> {
         fill,
         line,
         text: str_param(p, "text").unwrap_or("").into(),
-        format: gridcraft_model::ShapeFormat { preset: preset.unwrap_or_default(), ..Default::default() },
+        format: gridcraft_model::ShapeFormat {
+            // Line callouts are outline-only in Excel.
+            no_fill: preset
+                .as_deref()
+                .is_some_and(|n| n.starts_with("borderCallout") || n.starts_with("accentCallout") || n.starts_with("accentBorderCallout")),
+            preset: preset.unwrap_or_default(),
+            ..Default::default()
+        },
         rotation: 0.0,
         math: Default::default(),
     };
