@@ -26,7 +26,9 @@ pub(super) fn command_search(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dial
         .session
         .commands()
         .into_iter()
-        .filter(|c| c.enabled)
+        // The legacy plain Align/Distribute commands default to one direction;
+        // search offers the explicit Align Left / Distribute Vertically etc.
+        .filter(|c| c.enabled && c.id != "arrange.align" && c.id != "arrange.distribute")
         .filter(|c| q.is_empty() || c.label.to_ascii_lowercase().contains(&q) || c.id.to_ascii_lowercase().contains(&q))
         .map(|c| (c.id.to_string(), c.label.to_string(), c.menu.join(" › "), c.shortcut_for_platform(mac)))
         .take(40)
