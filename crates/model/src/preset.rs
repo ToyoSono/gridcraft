@@ -397,38 +397,65 @@ fn bent_arrow_subpaths(name: &str, adj: &[f64], aspect: f32) -> Vec<Poly> {
     vec![p]
 }
 
-/// Curved arrow (right form; the others are mirrors/rotations of it): a
-/// band of thickness adj1 (0.25 ss) sweeping about 240 degrees around
-/// the left of the box from a tail cut at the upper right to a head at
-/// the lower right pointing right. Head width adj2 (0.5 ss), head
-/// length adj3 (0.25 ss); in a square box the head tip is (1, 0.74) and
-/// its base corners (0.75, 0.49) / (0.75, 0.99), where the sites sit.
+/// Guide points of the curved-right arrow in a box `w` x `h`
+/// (absolute units, short side `ss`): centre height of the elliptical
+/// loop, head base x, shaft top/bottom and head base top/bottom at
+/// that x, head tip height and tail-cut centre height. ECMA-376
+/// guides: adj1 shaft thickness, adj2 head width, adj3 head length,
+/// defaults 0.25 / 0.5 / 0.25 of the short side.
+fn curved_right_guides(adj: &[f64], w: f32, h: f32) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+    let ss = w.min(h);
+    let aw = adj_at(adj, 1, 0.5).clamp(0.02, 0.98) * ss;
+    let th = adj_at(adj, 0, 0.25).clamp(0.01, 0.9) * ss;
+    let th = th.min(aw);
+    let ah = adj_at(adj, 2, 0.25).clamp(0.01, 0.49) * ss;
+    let g8 = h / 2.0 - (th + aw) / 4.0;
+    let g18 = g8 + th;
+    let cy = (g8 + g18) / 2.0;
+    let g23 = (w * w - ah * ah).max(0.0).sqrt() * g8 / w;
+    let (shaft_t, shaft_b) = (g8 + g23, g18 + g23);
+    let half = (aw - th) / 2.0;
+    (cy, w - ah, shaft_t, shaft_b, shaft_t - half, shaft_b + half, (shaft_t + shaft_b) / 2.0, th / 2.0)
+}
+
+/// Curved arrow (right form; the others are mirrors/rotations of it):
+/// an elliptical loop band centred on the right edge — the tail cut
+/// at the upper right, the band sweeping left and back to a head at
+/// the lower right pointing right, as Excel draws it. The outer
+/// ellipse touches the top edge and the left site; the inner ellipse
+/// meets the tail cut's bottom and pinches to the same left point.
 fn curved_arrow_subpaths(name: &str, adj: &[f64], aspect: f32) -> Vec<Poly> {
-    // The up/down forms rotate the right form, so their short-side
-    // factors come from the reciprocal aspect.
+    // The up/down forms rotate the right form, so their box is the
+    // reciprocal aspect before rotation.
     let aspect = if matches!(name, "curvedUpArrow" | "curvedDownArrow") && aspect.is_finite() && aspect > 0.0 { 1.0 / aspect } else { aspect };
-    let (sx, sy) = ss_factors(aspect);
-    let th = adj_at(adj, 0, 0.25).clamp(0.01, 0.9);
-    let aw = adj_at(adj, 1, 0.5).clamp(0.02, 0.98);
-    let ah = adj_at(adj, 2, 0.25).clamp(0.01, 0.49);
-    // Outer ellipse touches the left and top edges; its centre sits a
-    // quarter of adj1 above the middle (left site y = 0.4375). The
-    // drawn band is just over half of adj1 thick, as Excel draws it
-    // (a fuller band reads as a fat open C, especially wide).
-    let cy = 0.5 - th * sy / 4.0;
-    let (orx, ory) = (0.5, cy);
-    let (irx, iry) = ((orx - 0.55 * th * sx).max(0.01), (ory - 0.55 * th * sy).max(0.01));
-    let tip = (1.0, 0.99008 - aw * sy / 2.0);
-    let base_x = 1.0 - ah * sx;
-    let (base_t, base_b) = ((base_x, tip.1 - aw * sy / 2.0), (base_x, tip.1 + aw * sy / 2.0));
-    let (a_tail, a_head) = (-72.0_f32.to_radians(), 70.0_f32.to_radians());
-    let mut p = arc(0.5, cy, orx, ory, a_tail, a_head - std::f32::consts::TAU, 56);
-    p.extend([base_b, tip, base_t]);
-    p = join(p, arc(0.5, cy, irx, iry, a_head - std::f32::consts::TAU, a_tail, 44));
+    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
+    let (w, h) = (aspect, 1.0);
+    let (cy, base_x, _shaft_t, _shaft_b, base_t, base_b, tip_y, tail_y) = curved_right_guides(adj, w, h);
+    let th = tail_y * 2.0;
+    // Outer arc: tail top (w, 0) around the left to below the head
+    // base; inner arc back from above the head base to the tail cut.
+    let theta = ((base_x - w) / w).clamp(-1.0, 1.0).acos();
+    let mut p = arc(
+        w,
+        cy,
+        w,
+        cy,
+        -std::f32::consts::FRAC_PI_2,
+        -std::f32::consts::FRAC_PI_2 - (std::f32::consts::TAU - theta - std::f32::consts::FRAC_PI_2),
+        64,
+    );
+    // The arc above ends at angle theta - 2pi (lower right); append
+    // the head, then the inner arc from angle theta back through the
+    // left pinch to the tail cut bottom (w, th).
+    p.extend([(base_x, base_b), (w, tip_y), (base_x, base_t)]);
+    let inner = arc(w, cy, w, (cy - th).max(0.01), theta, theta + (std::f32::consts::TAU - theta - std::f32::consts::FRAC_PI_2), 64);
+    p = join(p, inner);
+    p.push((w, 0.0));
+    let p = map(&p, |(x, y)| (x / w, y / h));
     let p = match name {
         "curvedLeftArrow" => flip_x(&p),
         // Rotate the right form a quarter turn anticlockwise: (x, y) ->
-        // (y, 1 - x), head tip (1, 0.74) -> (0.74, 0).
+        // (y, 1 - x), head tip at the top.
         "curvedUpArrow" => map(&p, |(x, y)| (y, 1.0 - x)),
         "curvedDownArrow" => flip_y(&map(&p, |(x, y)| (y, 1.0 - x))),
         _ => p,
@@ -436,31 +463,59 @@ fn curved_arrow_subpaths(name: &str, adj: &[f64], aspect: f32) -> Vec<Poly> {
     vec![p]
 }
 
-/// Circular arrow / left-right circular arrow: ring band 0.25 ss thick
-/// (outer radius 0.5, inner 0.25 in a square box) with a head at the
-/// right side pointing clockwise (base corners (0.98, 0.38) /
-/// (0.73, 0.38), tip (1, 0.5), where the sites sit). The single arrow's
-/// band runs the long way round to a tail cut at the lower right; the
-/// left-right form is two half bands with heads at right and left.
-fn circular_arrow_subpaths(name: &str, aspect: f32) -> Vec<Poly> {
-    let (sx, sy) = ss_factors(aspect);
-    let (orx, ory) = (0.5, 0.5);
-    let (irx, iry) = ((0.5 - 0.25 * sx).max(0.01), (0.5 - 0.25 * sy).max(0.01));
-    // Head base corners and tip, scaled from the square-box sites.
-    let head = [(1.0 - 0.02051 * sx, 0.5 - 0.12233 * sy), (1.0, 0.5), (1.0 - 0.27051 * sx, 0.5 - 0.12233 * sy)];
+/// Circular arrow / left-right circular arrow: a half-arch band
+/// (outer ellipse inset by half the band thickness adj1, default
+/// 0.125 ss; inner ellipse one band thinner) ending in a head whose
+/// base corners sit either side of the band end and whose tip is at
+/// mid-height, as Excel draws it. The single arrow's other end is a
+/// flat tail cut at mid-height on the left; the left-right form has
+/// a mirrored head there instead.
+fn circular_arrow_subpaths(name: &str, adj: &[f64], aspect: f32) -> Vec<Poly> {
+    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
+    let (w, h) = (aspect, 1.0);
+    let ss = w.min(h);
+    let th = adj_at(adj, 0, 0.125).clamp(0.01, 0.49) * ss;
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let (orx, ory) = ((w - th) / 2.0, (h - th) / 2.0);
+    let (irx, iry) = ((orx - th).max(0.01), (ory - th).max(0.01));
+    // Band-end centre on the mid ellipse at the preset's end angle
+    // (adj3 default 340.96 degrees, mapped through the ellipse axes
+    // as the guides do), head base corners th either side of it in x,
+    // tip at mid-height.
+    let end = |sign: f32| {
+        let (mx, my) = (orx - th / 2.0, ory - th / 2.0);
+        let a = (-19.04_f32).to_radians();
+        let phi = (mx * a.sin()).atan2(my * a.cos());
+        let centre = (cx + sign * mx * phi.cos(), cy + my * phi.sin());
+        (centre, (centre.0 + sign * th, centre.1), (centre.0 - sign * th, centre.1), (cx + sign * mx, cy))
+    };
+    let (_c, base_o, base_i, tip) = end(1.0);
+    let theta_o = ((base_o.1 - cy) / ory).clamp(-1.0, 1.0).asin();
+    let theta_i = ((base_i.1 - cy) / iry).clamp(-1.0, 1.0).asin();
+    let mut p;
     if name == "leftRightCircularArrow" {
-        let top = {
-            let mut p = arc(0.5, 0.5, orx, ory, -166.0_f32.to_radians(), -14.0_f32.to_radians(), 40);
-            p.extend(head);
-            join(p, arc(0.5, 0.5, irx, iry, -28.0_f32.to_radians(), -152.0_f32.to_radians(), 32))
-        };
-        let bottom = map(&top, |(x, y)| (1.0 - x, 1.0 - y));
-        return vec![top, bottom];
+        let (_cl, base_ol, base_il, tip_l) = end(-1.0);
+        p = arc(cx, cy, orx, ory, std::f32::consts::PI - theta_o, std::f32::consts::TAU + theta_o, 64);
+        p.extend([base_o, tip, base_i]);
+        p = join(p, arc(cx, cy, irx, iry, theta_i, -std::f32::consts::PI - theta_i, 56));
+        p.extend([base_il, tip_l, base_ol]);
+    } else {
+        p = arc(cx, cy, orx, ory, std::f32::consts::PI, std::f32::consts::TAU + theta_o, 64);
+        p.extend([base_o, tip, base_i]);
+        p = join(p, arc(cx, cy, irx, iry, theta_i, -std::f32::consts::PI, 56));
     }
-    let mut p = arc(0.5, 0.5, orx, ory, 19.0_f32.to_radians(), -14.0_f32.to_radians() + std::f32::consts::TAU, 64);
-    p.extend(head);
-    p = join(p, arc(0.5, 0.5, irx, iry, -28.0_f32.to_radians() + std::f32::consts::TAU, 19.0_f32.to_radians(), 52));
-    vec![p]
+    vec![map(&p, |(x, y)| (x / w, y / h))]
+}
+
+/// Moon: crescent between two ellipses centred on the right edge —
+/// the outer touching the left site and both right corners (the
+/// tips), the inner meeting the same tips with its innermost point
+/// at adj (default 0.5) of the short side from the left.
+fn moon_subpaths(adj: &[f64], aspect: f32) -> Vec<Poly> {
+    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
+    let inner_x = (adj_at(adj, 0, 0.5).clamp(0.02, 0.98) * aspect.min(1.0) / aspect).clamp(0.01, 0.99);
+    let outer = arc(1.0, 0.5, 1.0, 0.5, -std::f32::consts::FRAC_PI_2, -1.5 * std::f32::consts::PI, 48);
+    vec![join(outer, arc(1.0, 0.5, 1.0 - inner_x, 0.5, std::f32::consts::FRAC_PI_2, 1.5 * std::f32::consts::PI, 48))]
 }
 
 /// Swoosh arrow: a slender sweeping band from the bottom-left tail
@@ -561,10 +616,7 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             v.push(poly(&[(0.59735, 0.04022), (0.73735, 0.04022), (0.40265, 0.95978), (0.26265, 0.95978)]));
             Some(v)
         }
-        "moon" => {
-            let outer = arc(0.5, 0.5, 0.5, 0.5, std::f32::consts::FRAC_PI_2, 1.5 * std::f32::consts::PI, 32);
-            one(join(outer, arc(0.72, 0.5, 0.42, 0.5, 1.5 * std::f32::consts::PI, 0.5 * std::f32::consts::PI, 32)))
-        }
+        "moon" => Some(moon_subpaths(adj, 1.0)),
         "sun" => {
             let mut p = Vec::new();
             for i in 0..8 {
@@ -849,7 +901,7 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             one(p)
         }
         "curvedRightArrow" | "curvedLeftArrow" | "curvedUpArrow" | "curvedDownArrow" => Some(curved_arrow_subpaths(name, adj, 1.0)),
-        "circularArrow" | "leftRightCircularArrow" => Some(circular_arrow_subpaths(name, 1.0)),
+        "circularArrow" | "leftRightCircularArrow" => Some(circular_arrow_subpaths(name, adj, 1.0)),
         "swooshArrow" => Some(swoosh_arrow_subpaths()),
         // ---- Stars and banners ----
         "star4" => one(star(4, 0.25, 0.0)),
@@ -984,13 +1036,14 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
 /// stretch with the box.
 pub fn preset_subpaths_aspect(name: &str, adj: &[f64], aspect: f32) -> Option<Vec<Poly>> {
     match name {
+        "moon" => Some(moon_subpaths(adj, aspect)),
         "can" => Some(can_subpaths(adj, aspect, 0.25)),
         "flowChartMagneticDisk" => Some(can_subpaths(adj, aspect, 1.0 / 3.0)),
         "flowChartMagneticDrum" => Some(drum_subpaths(adj, aspect)),
         "quadArrow" => Some(quad_arrow_subpaths(adj, aspect)),
         "bentArrow" | "bentUpArrow" => Some(bent_arrow_subpaths(name, adj, aspect)),
         "curvedRightArrow" | "curvedLeftArrow" | "curvedUpArrow" | "curvedDownArrow" => Some(curved_arrow_subpaths(name, adj, aspect)),
-        "circularArrow" | "leftRightCircularArrow" => Some(circular_arrow_subpaths(name, aspect)),
+        "circularArrow" | "leftRightCircularArrow" => Some(circular_arrow_subpaths(name, adj, aspect)),
         _ => preset_subpaths(name, adj),
     }
 }
@@ -1635,6 +1688,65 @@ pub fn connection_sites_aspect(name: &str, adj: &[f64], aspect: f32) -> Vec<Conn
         }
         "can" => {
             v[0].pos.1 = a(0, 0.25).clamp(0.0, 0.5);
+        }
+        "curvedRightArrow" | "curvedLeftArrow" | "curvedUpArrow" | "curvedDownArrow" => {
+            // Sites follow the elliptical loop at any aspect: head
+            // base x and tail height are short-side fractions, so the
+            // square table alone misplaces them on a stretched box.
+            let vertical = matches!(name, "curvedUpArrow" | "curvedDownArrow");
+            let (w, h) = if vertical { (1.0 / aspect, 1.0) } else { (aspect, 1.0) };
+            let (cy, base_x, _st, _sb, base_t, base_b, _tip_y, tail_y) = curved_right_guides(adj, w, h);
+            let tip_y = 1.0 - adj_at(adj, 1, 0.5).clamp(0.02, 0.98) * w.min(h) / 2.0;
+            // Right-form sites in table order: left, head base
+            // bottom, tip, head base top, tail.
+            let right = [(0.0, cy), (base_x / w, base_b), (1.0, tip_y), (base_x / w, base_t), (1.0, tail_y)];
+            let order: [usize; 5] = match name {
+                "curvedLeftArrow" => [4, 3, 2, 1, 0],
+                "curvedUpArrow" => [2, 3, 4, 0, 1],
+                "curvedDownArrow" => [0, 4, 3, 2, 1],
+                _ => [0, 1, 2, 3, 4],
+            };
+            for (i, &src) in order.iter().enumerate() {
+                let (x, y) = right[src];
+                v[i].pos = match name {
+                    "curvedLeftArrow" => (1.0 - x, y),
+                    "curvedUpArrow" => (y, 1.0 - x),
+                    "curvedDownArrow" => (y, x),
+                    _ => (x, y),
+                };
+            }
+        }
+        "circularArrow" | "leftRightCircularArrow" => {
+            // Arch band: head base corners and tip move with the
+            // short-side band thickness and the ellipse axes.
+            let (w, h) = (aspect, 1.0);
+            let ss = w.min(h);
+            let th = a(0, 0.125).clamp(0.01, 0.49) * ss;
+            let (cx, cy) = (w / 2.0, h / 2.0);
+            let (mx, my) = ((w - th) / 2.0 - th / 2.0, (h - th) / 2.0 - th / 2.0);
+            let ang = (-19.04_f32).to_radians();
+            let phi = (mx * ang.sin()).atan2(my * ang.cos());
+            let centre = (cx + mx * phi.cos(), cy + my * phi.sin());
+            let base_o = ((centre.0 + th) / w, centre.1);
+            let base_i = ((centre.0 - th) / w, centre.1);
+            let tip = ((cx + mx) / w, cy);
+            if name == "circularArrow" {
+                v[0].pos = (th / w, cy);
+                v[1].pos = base_o;
+                v[2].pos = tip;
+                v[3].pos = base_i;
+            } else {
+                v[0].pos = (1.0 - tip.0, cy);
+                v[1].pos = (1.0 - base_o.0, base_o.1);
+                v[2].pos = base_o;
+                v[3].pos = tip;
+                v[4].pos = base_i;
+                v[5].pos = (1.0 - base_i.0, base_i.1);
+            }
+        }
+        "moon" => {
+            // Inner innermost point: adj of the short side.
+            v[3].pos.0 = (a(0, 0.5).clamp(0.02, 0.98) * aspect.min(1.0) / aspect).clamp(0.01, 0.99);
         }
         _ => {}
     }
