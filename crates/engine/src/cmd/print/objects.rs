@@ -299,7 +299,7 @@ fn draw_shape(pg: &mut Page, wb: &Workbook, shp: &gridcraft_model::Shape, b: &Bl
             }
         }
     } else if !shp.format.preset.is_empty()
-        && let Some(subs) = gridcraft_model::preset::preset_subpaths(&shp.format.preset, &shp.format.adj)
+        && let Some(subs) = gridcraft_model::preset::preset_subpaths_aspect(&shp.format.preset, &shp.format.adj, w / h.max(0.01))
     {
         let (pts, tris) = gridcraft_model::preset::triangulate_subpaths(&subs);
         for t in &tris {

@@ -325,7 +325,7 @@ fn shape_svg(shape: &Shape, wb: &Workbook, w: f32, h: f32) -> String {
         return out;
     }
     if !shape.format.preset.is_empty() {
-        match gridcraft_model::preset::preset_subpaths(&shape.format.preset, &shape.format.adj) {
+        match gridcraft_model::preset::preset_subpaths_aspect(&shape.format.preset, &shape.format.adj, w / h.max(0.01)) {
             Some(subs) => {
                 // Line-only subpaths (fold/leader/accent lines) stroke
                 // separately; inside the even-odd fill path they would
@@ -626,7 +626,7 @@ fn shape_prims(shape: &Shape, wb: &Workbook, rect: Rect, scale: f32) -> Vec<Prim
         return prims;
     }
     if !shape.format.preset.is_empty()
-        && let Some(subs) = gridcraft_model::preset::preset_subpaths(&shape.format.preset, &shape.format.adj)
+        && let Some(subs) = gridcraft_model::preset::preset_subpaths_aspect(&shape.format.preset, &shape.format.adj, w / h.max(0.01))
     {
         let (pts, tris) = gridcraft_model::preset::triangulate_subpaths(&subs);
         let mut prims: Vec<Prim> = Vec::new();
