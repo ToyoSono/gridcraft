@@ -153,6 +153,22 @@ pub fn preset_info(name: &str) -> Option<&'static PresetInfo> {
     PRESETS.iter().find(|p| p.name == name)
 }
 
+/// Natural insertion size (points) for presets whose Excel appearance
+/// depends on a non-square box. leftRightArrow / upDownArrow have
+/// adj1 = adj2 = 0.5 (shaft half the cross side, each head half the
+/// short side long), so a square box is a diamond in Excel too; Excel
+/// shapes are drawn wide / tall (about 2.7:1 in Toyohide's check), and
+/// inserting at that aspect gives the thin-shaft arrow instead.
+/// quadArrow is square. `None` keeps the generic 144x96 default.
+pub fn preset_default_size(name: &str) -> Option<(f32, f32)> {
+    match name {
+        "leftRightArrow" => Some((192.0, 72.0)),
+        "upDownArrow" => Some((72.0, 192.0)),
+        "quadArrow" => Some((96.0, 96.0)),
+        _ => None,
+    }
+}
+
 type Pt = (f32, f32);
 type Poly = Vec<Pt>;
 

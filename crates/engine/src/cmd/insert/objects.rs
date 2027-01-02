@@ -174,6 +174,8 @@ pub(super) fn insert_shape(s: &mut Session, p: &Json) -> Result<Json> {
     } else {
         Color::Theme(4, -250)
     });
+    let (default_w, default_h) =
+        preset.as_deref().and_then(gridcraft_model::preset::preset_default_size).unwrap_or((144.0, if kind == ShapeKind::Line { 0.0 } else { 96.0 }));
     let shape = Shape {
         id,
         kind,
@@ -181,8 +183,8 @@ pub(super) fn insert_shape(s: &mut Session, p: &Json) -> Result<Json> {
             cell: at,
             dx: 0.0,
             dy: 0.0,
-            width: f64_param(p, "width").unwrap_or(144.0) as f32,
-            height: f64_param(p, "height").unwrap_or(if kind == ShapeKind::Line { 0.0 } else { 96.0 }) as f32,
+            width: f64_param(p, "width").unwrap_or(f64::from(default_w)) as f32,
+            height: f64_param(p, "height").unwrap_or(f64::from(default_h)) as f32,
             mode: anchor_mode_param(p).unwrap_or_default(),
         },
         fill,
