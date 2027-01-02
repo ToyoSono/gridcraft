@@ -3,8 +3,7 @@
 
 use gridcraft_core::{CellRef, RangeRef, Value};
 use gridcraft_model::{
-    Anchor, Chart, Color, DefinedName, HAlign, LegendPos, NumFmt, Shape, ShapeKind, Sheet, SheetViewMode, TableColumn, TotalsFn, Trendline,
-    TrendlineKind, Workbook,
+    Chart, Color, DefinedName, HAlign, LegendPos, NumFmt, Shape, ShapeKind, SheetViewMode, TableColumn, TotalsFn, Trendline, TrendlineKind, Workbook,
 };
 use serde_json::{Value as Json, json};
 
@@ -24,7 +23,7 @@ pub(crate) use cells::is_checkbox_cell;
 use cells::{background, checkbox, draw_border, new_cell_style, recently_used, theme_colors, theme_fonts, toggle_checkbox, use_in_formula};
 use chart::{add_element, change_colors, format_series, move_chart, quick_layout, select_data, set_scatter_series_x, set_values_range};
 use data::{from_csv, from_table_range, queries, table_resize};
-use objects::{align, arrange, rotate, selection_pane, shape_fill, shape_outline};
+use objects::{align, align_to, arrange, distribute, distribute_to, rotate, selection_pane, shape_fill, shape_outline};
 pub(crate) use scripts::has_scripts;
 use scripts::{all_scripts, delete_script, new_script, record, run_script, stop_action, trust_scripts};
 use window::{arrange_all, custom_views, hide_window, new_window, ruler, set_view, split, switch_windows, unhide_window, watch_window};
@@ -135,9 +134,90 @@ pub fn specs() -> Vec<CommandSpec> {
             "Align",
             ["Page Layout", "Arrange"],
             None,
-            "{kind: chart|image|shape|slicer|equation|control, ids: [..], align: left|center|right|top|middle|bottom}",
+            "{objects: [{kind, id}, ..], align: left|center|right|top|middle|bottom} or legacy {kind, ids: [..], align} (aligns to the selection bounding box; groups move with their members)",
             has_doc,
             align
+        ),
+        cmd!(
+            "arrange.alignLeft",
+            "Align Left",
+            ["Shape Format", "Arrange"],
+            None,
+            "{objects: [{kind, id}, ..]} (two or more; aligns left edges to the selection bounding box)",
+            has_doc,
+            |s, p| align_to(s, p, "left")
+        ),
+        cmd!(
+            "arrange.alignCenter",
+            "Align Center",
+            ["Shape Format", "Arrange"],
+            None,
+            "{objects: [{kind, id}, ..]} (two or more; aligns centres horizontally)",
+            has_doc,
+            |s, p| align_to(s, p, "center")
+        ),
+        cmd!(
+            "arrange.alignRight",
+            "Align Right",
+            ["Shape Format", "Arrange"],
+            None,
+            "{objects: [{kind, id}, ..]} (two or more; aligns right edges to the selection bounding box)",
+            has_doc,
+            |s, p| align_to(s, p, "right")
+        ),
+        cmd!(
+            "arrange.alignTop",
+            "Align Top",
+            ["Shape Format", "Arrange"],
+            None,
+            "{objects: [{kind, id}, ..]} (two or more; aligns top edges to the selection bounding box)",
+            has_doc,
+            |s, p| align_to(s, p, "top")
+        ),
+        cmd!(
+            "arrange.alignMiddle",
+            "Align Middle",
+            ["Shape Format", "Arrange"],
+            None,
+            "{objects: [{kind, id}, ..]} (two or more; aligns centres vertically)",
+            has_doc,
+            |s, p| align_to(s, p, "middle")
+        ),
+        cmd!(
+            "arrange.alignBottom",
+            "Align Bottom",
+            ["Shape Format", "Arrange"],
+            None,
+            "{objects: [{kind, id}, ..]} (two or more; aligns bottom edges to the selection bounding box)",
+            has_doc,
+            |s, p| align_to(s, p, "bottom")
+        ),
+        cmd!(
+            "arrange.distribute",
+            "Distribute",
+            ["Page Layout", "Arrange"],
+            None,
+            "{objects: [{kind, id}, ..], direction: horizontal|vertical} or legacy {kind, ids: [..], direction} (three or more; equal gaps, outermost stay)",
+            has_doc,
+            distribute
+        ),
+        cmd!(
+            "arrange.distributeHorizontally",
+            "Distribute Horizontally",
+            ["Shape Format", "Arrange"],
+            None,
+            "{objects: [{kind, id}, ..]} (three or more; equal horizontal gaps, outermost stay)",
+            has_doc,
+            |s, p| distribute_to(s, p, "horizontal")
+        ),
+        cmd!(
+            "arrange.distributeVertically",
+            "Distribute Vertically",
+            ["Shape Format", "Arrange"],
+            None,
+            "{objects: [{kind, id}, ..]} (three or more; equal vertical gaps, outermost stay)",
+            has_doc,
+            |s, p| distribute_to(s, p, "vertical")
         ),
         cmd!(
             "arrange.group",

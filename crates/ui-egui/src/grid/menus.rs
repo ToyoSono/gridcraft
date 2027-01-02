@@ -473,7 +473,7 @@ pub(super) fn object_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
             // right-clicked is one of several selected.
             items.extend([("Cut", "ui:cutObjects"), ("Copy", "ui:copyObjects"), ("Duplicate", "ui:duplicateObjects"), ("Delete", "object.delete")]);
             if app.selected_objects.len() >= 2 {
-                items.extend([("-", ""), ("Group", "ui:groupObjects")]);
+                items.extend([("-", ""), ("Align", "ui:alignMenu"), ("Group", "ui:groupObjects")]);
             }
             if kind == "group" {
                 items.extend([("-", ""), ("Ungroup", "ui:ungroupObjects"), ("Format Shape…", "ui:formatObject")]);
@@ -502,6 +502,30 @@ pub(super) fn object_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
             for (label, action) in items {
                 if label == "-" {
                     ui.separator();
+                    continue;
+                }
+                if action == "ui:alignMenu" {
+                    let objects = app.selected_objects_json();
+                    ui.menu_button(lang.tr(label), |ui| {
+                        for (item, cmd) in [
+                            ("Align Left", "arrange.alignLeft"),
+                            ("Align Center", "arrange.alignCenter"),
+                            ("Align Right", "arrange.alignRight"),
+                            ("Align Top", "arrange.alignTop"),
+                            ("Align Middle", "arrange.alignMiddle"),
+                            ("Align Bottom", "arrange.alignBottom"),
+                            ("Distribute Horizontally", "arrange.distributeHorizontally"),
+                            ("Distribute Vertically", "arrange.distributeVertically"),
+                        ] {
+                            if ui.add(egui::Button::new(lang.tr(item)).frame(false).min_size(vec2(210.0, 20.0))).clicked() {
+                                close = true;
+                                ui.close();
+                                if let Err(e) = app.run(cmd, json!({"objects": objects.clone()})) {
+                                    app.alert(e);
+                                }
+                            }
+                        }
+                    });
                     continue;
                 }
                 if ui.add(egui::Button::new(lang.tr(label)).frame(false).min_size(vec2(190.0, 20.0))).clicked() {

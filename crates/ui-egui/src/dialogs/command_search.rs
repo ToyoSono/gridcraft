@@ -93,6 +93,14 @@ pub(super) fn command_search(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dial
             app.copy_to_clipboard(ui.ctx(), &id);
         } else if id == "edit.paste" {
             app.paste_from_clipboard();
+        } else if id.starts_with("arrange.align") || id.starts_with("arrange.distribute") || id == "object.group" || id == "object.ungroup" {
+            // These act on the selected objects, which only the UI knows.
+            let objects = app.selected_objects_json();
+            match app.run(&id, json!({"objects": objects})) {
+                Ok(reply) if id == "object.group" || id == "object.ungroup" => app.select_reply_objects(&reply),
+                Ok(_) => {}
+                Err(e) => app.alert(e),
+            }
         } else {
             app.run_or_alert(&id, json!({}));
         }
