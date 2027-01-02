@@ -327,16 +327,28 @@ fn shape_svg(shape: &Shape, wb: &Workbook, w: f32, h: f32) -> String {
     if !shape.format.preset.is_empty() {
         match gridcraft_model::preset::preset_subpaths(&shape.format.preset, &shape.format.adj) {
             Some(subs) => {
-                let mut d = String::new();
-                for sub in &subs {
-                    for (i, q) in sub.iter().enumerate() {
-                        let _ = write!(d, "{}{},{} ", if i == 0 { "M" } else { "L" }, num(q.0 * w), num(q.1 * h));
+                // Line-only subpaths (fold/leader/accent lines) stroke
+                // separately; inside the even-odd fill path they would
+                // punch sliver holes in the shape.
+                let path_of = |want_line: bool| {
+                    let mut d = String::new();
+                    for sub in subs.iter().filter(|s| gridcraft_model::preset::is_line_subpath(s) == want_line) {
+                        for (i, q) in sub.iter().enumerate() {
+                            let _ = write!(d, "{}{},{} ", if i == 0 { "M" } else { "L" }, num(q.0 * w), num(q.1 * h));
+                        }
+                        d.push_str("Z ");
                     }
-                    d.push_str("Z ");
-                }
+                    d
+                };
                 let dash = gridcraft_model::preset::dash_pattern(&shape.format.dash)
                     .map_or(String::new(), |(a, b)| format!(" stroke-dasharray=\"{},{}\"", num(a), num(b)));
-                let _ = write!(out, "<path d=\"{d}\" fill-rule=\"evenodd\"{paint}{dash}/>");
+                let _ = write!(out, "<path d=\"{}\" fill-rule=\"evenodd\"{paint}{dash}/>", path_of(false));
+                let lines = path_of(true);
+                if !lines.is_empty() && !shape.format.no_line {
+                    let color = hex_of(shape.line, wb).unwrap_or_else(|| "#000000".into());
+                    let width = shape.format.stroke_width_pt().unwrap_or(0.75).clamp(0.1, 100.0);
+                    let _ = write!(out, "<path d=\"{lines}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{}\"{dash}/>", num(width as f32));
+                }
             }
             None => {
                 let _ = write!(out, "<rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\"{paint}/>", num(w), num(h));

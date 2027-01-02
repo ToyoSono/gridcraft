@@ -505,12 +505,19 @@ fn connector_xlsx_form(kind: ConnectorKind, route: &[(f32, f32)]) -> ConnectorFo
         let segments = interior.len() + 1;
         let units: Vec<(f32, f32)> = interior.iter().map(|q| unit(*q)).collect();
         let adj: Vec<f64> = match segments {
-            2 => vec![f64::from(units[0].0)],
             4 => vec![f64::from(units[0].0), f64::from(units[1].1)],
             5 => vec![f64::from(units[0].0), f64::from(units[1].1), f64::from(units[2].0)],
             _ => vec![f64::from(units[0].0)],
         };
-        (format!("{prefix}{}", segments.clamp(2, 5)), adj)
+        // A one-bend (2-segment) route writes as bent/curvedConnector3,
+        // not Connector2: Excel repaired every Connector2 file in the
+        // ribbon bisect (curved adj 100000 and 50000, elbow adj 100000;
+        // the no-rotation Connector3 variant carried an extra adj2,
+        // which Connector3 does not define). Connector3 with adj1 at
+        // the bend ratio draws the same L (the second bend degenerates
+        // onto the end corner) and is the form Excel itself uses for
+        // elbow/curved connectors. Glue is unaffected.
+        (format!("{prefix}{}", segments.clamp(3, 5)), adj)
     };
     let (off, ext) =
         if rotation == 0.0 { ((placed.0, placed.1), (pw, ph)) } else { ((placed.0 + pw / 2.0 - ph / 2.0, placed.1 + ph / 2.0 - pw / 2.0), (ph, pw)) };
