@@ -341,7 +341,7 @@ fn paint_preset_preview(p: &egui::Painter, r: egui::Rect, name: &str, color: egu
         return;
     }
     let p = &p.with_clip_rect(r.intersect(p.clip_rect()));
-    let Some(subs) = preset::preset_subpaths(name, &[]) else { return };
+    let Some(subs) = preset::preset_subpaths_aspect(name, &[], r.width() / r.height().max(0.01)) else { return };
     let (pts, tris) = preset::triangulate_subpaths(&subs);
     let at = |q: (f32, f32)| egui::pos2(r.left() + q.0.clamp(0.0, 1.0) * r.width(), r.top() + q.1.clamp(0.0, 1.0) * r.height());
     let mut mesh = egui::Mesh::default();

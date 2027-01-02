@@ -246,6 +246,233 @@ fn transpose(p: &Poly) -> Poly {
     map(p, |(x, y)| (y, x))
 }
 
+/// Short-side fractions for a box of aspect `width / height`: a length of
+/// `f * ss` (the DrawingML guide unit, `ss` = short side) is `f * sx` of
+/// the width and `f * sy` of the height. Square box: both 1.
+fn ss_factors(aspect: f32) -> (f32, f32) {
+    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
+    (1.0 / aspect.max(1.0), aspect.min(1.0))
+}
+fn adj_at(adj: &[f64], i: usize, d: f32) -> f32 {
+    adj.get(i).map_or(d, |v| (*v as f32).clamp(-1.0, 2.0))
+}
+
+/// Can / magnetic disk: vertical cylinder. The top ellipse is `adj * ss`
+/// tall (can adj default 0.25, disk fixed 1/3, matching its inner
+/// connection site at y = 1/3); the bottom half of the top ellipse is an
+/// internal line.
+fn can_subpaths(adj: &[f64], aspect: f32, default_adj: f32) -> Vec<Poly> {
+    let (_, sy) = ss_factors(aspect);
+    let ry = (adj_at(adj, 0, default_adj).clamp(0.02, 0.98) / 2.0 * sy).min(0.49);
+    let mut p = arc(0.5, ry, 0.5, ry, std::f32::consts::PI, std::f32::consts::TAU, 24);
+    p.push((1.0, 1.0 - ry));
+    p = join(p, arc(0.5, 1.0 - ry, 0.5, ry, 0.0, std::f32::consts::PI, 24));
+    let top = arc(0.5, ry, 0.5, ry, 0.0, std::f32::consts::PI, 24);
+    let mut sliver = top.clone();
+    sliver.extend(top.iter().rev().map(|&(x, y)| (x, y + 0.0012)));
+    vec![p, sliver]
+}
+
+/// Direct-access storage (magnetic drum): the can turned on its side, a
+/// horizontal cylinder. Elliptical faces are 1/3 of the short side wide
+/// (inner site at x = 2/3); the left half of the right face ellipse is an
+/// internal line.
+fn drum_subpaths(adj: &[f64], aspect: f32) -> Vec<Poly> {
+    let (sx, _) = ss_factors(aspect);
+    let rx = (adj_at(adj, 0, 1.0 / 3.0).clamp(0.02, 0.98) / 2.0 * sx).min(0.49);
+    let mut p = arc(rx, 0.5, rx, 0.5, -std::f32::consts::FRAC_PI_2, -1.5 * std::f32::consts::PI, 24);
+    p.push((1.0 - rx, 1.0));
+    p = join(p, arc(1.0 - rx, 0.5, rx, 0.5, std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2, 24));
+    let face = arc(1.0 - rx, 0.5, rx, 0.5, -std::f32::consts::FRAC_PI_2, -1.5 * std::f32::consts::PI, 24);
+    let mut sliver = face.clone();
+    sliver.extend(face.iter().rev().map(|&(x, y)| (x + 0.0012, y)));
+    vec![p, sliver]
+}
+
+/// Stored data: left side convex, right side concave, both arcs 1/6 of
+/// the width deep (right site at x = 5/6, the concave arc's innermost
+/// point).
+fn online_storage_subpaths() -> Vec<Poly> {
+    let d = 1.0 / 6.0;
+    let mut p = poly(&[(d, 0.0), (1.0, 0.0)]);
+    p = join(p, arc(1.0, 0.5, d, 0.5, -std::f32::consts::FRAC_PI_2, -1.5 * std::f32::consts::PI, 24));
+    p.push((d, 1.0));
+    p = join(p, arc(d, 0.5, d, 0.5, std::f32::consts::FRAC_PI_2, 1.5 * std::f32::consts::PI, 24));
+    vec![p]
+}
+
+/// Gear: solid (no centre hole, as Excel draws it). Teeth are centred at
+/// -90deg + i*step, where the connection sites sit on the tooth-tip
+/// chords; tooth depth is adj1 of the short side (gear6 0.15, gear9
+/// 0.10), so the root radius is 0.5 - adj1.
+fn gear_subpaths(name: &str, adj: &[f64]) -> Vec<Poly> {
+    let (n, depth) = if name == "gear6" { (6usize, adj_at(adj, 0, 0.15)) } else { (9usize, adj_at(adj, 0, 0.10)) };
+    let root = 0.5 - depth.clamp(0.02, 0.4);
+    let w = std::f32::consts::TAU / n as f32;
+    let mut p = Vec::new();
+    for i in 0..n {
+        let c = -std::f32::consts::FRAC_PI_2 + i as f32 * w;
+        for (da, r) in [(-0.32 * w, root), (-0.20 * w, 0.5), (0.20 * w, 0.5), (0.32 * w, root), (0.5 * w, root)] {
+            p.push((0.5 + r * (c + da).cos(), 0.5 + r * (c + da).sin()));
+        }
+    }
+    vec![p]
+}
+
+/// Quad arrow: adj1 shaft width, adj2 head half-width, adj3 head length,
+/// all fractions of the short side (defaults 0.225 each), so a wide box
+/// keeps the head and shaft proportions instead of stretching them.
+fn quad_arrow_subpaths(adj: &[f64], aspect: f32) -> Vec<Poly> {
+    let (sx, sy) = ss_factors(aspect);
+    let sw = adj_at(adj, 0, 0.225).clamp(0.01, 0.9) / 2.0;
+    let hw = adj_at(adj, 1, 0.225).clamp(0.01, 0.49);
+    let hl = adj_at(adj, 2, 0.225).clamp(0.01, 0.49);
+    let (swx, swy, hwx, hwy, hlx, hly) = (sw * sx, sw * sy, hw * sx, hw * sy, hl * sx, hl * sy);
+    let c = 0.5;
+    vec![poly(&[
+        (c, 0.0),
+        (c + hwx, hly),
+        (c + swx, hly),
+        (c + swx, c - swy),
+        (1.0 - hlx, c - swy),
+        (1.0 - hlx, c - hwy),
+        (1.0, c),
+        (1.0 - hlx, c + hwy),
+        (1.0 - hlx, c + swy),
+        (c + swx, c + swy),
+        (c + swx, 1.0 - hly),
+        (c + hwx, 1.0 - hly),
+        (c, 1.0),
+        (c - hwx, 1.0 - hly),
+        (c - swx, 1.0 - hly),
+        (c - swx, c + swy),
+        (hlx, c + swy),
+        (hlx, c + hwy),
+        (0.0, c),
+        (hlx, c - hwy),
+        (hlx, c - swy),
+        (c - swx, c - swy),
+        (c - swx, hly),
+        (c - hwx, hly),
+    ])]
+}
+
+/// Bent-up arrow: horizontal shaft along the bottom turning up at the
+/// right, head pointing up (head centre x = 0.75, base y = 0.25 in a
+/// square box, where the sites sit), with a sharp inner corner. Bent
+/// arrow: vertical shaft up the left turning right at the top, head
+/// pointing right (tip (1, 0.25), base corners (0.75, 0) / (0.75, 0.5)),
+/// the bend swept as a quarter arc (outer radius 0.5 ss, inner
+/// 0.5 ss - thickness). adj1 shaft thickness, adj2 head half-width,
+/// adj3 head length, defaults 0.25 of the short side each.
+fn bent_arrow_subpaths(name: &str, adj: &[f64], aspect: f32) -> Vec<Poly> {
+    let (sx, sy) = ss_factors(aspect);
+    let th = adj_at(adj, 0, 0.25).clamp(0.01, 0.9);
+    let hw = adj_at(adj, 1, 0.25).clamp(0.01, 0.49);
+    let hl = adj_at(adj, 2, 0.25).clamp(0.01, 0.49);
+    if name == "bentUpArrow" {
+        let cx = 1.0 - hw * sx;
+        let (shaft_l, shaft_r) = (cx - th * sx / 2.0, cx + th * sx / 2.0);
+        let head_base = hl * sy;
+        let shaft_top = 1.0 - th * sy;
+        let mut p = poly(&[(0.0, 1.0), (0.0, shaft_top), (shaft_l, shaft_top)]);
+        p.extend([(shaft_l, head_base), (cx - hw * sx, head_base), (cx, 0.0), (cx + hw * sx, head_base), (shaft_r, head_base), (shaft_r, 1.0)]);
+        return vec![p];
+    }
+    let cy = hw * sy;
+    let base_x = 1.0 - hl * sx;
+    let shaft_b = cy + th * sy / 2.0;
+    // Bend centre: outer arc (radius 0.5 ss) tangent to the left edge
+    // and the horizontal shaft's top edge; inner arc shares the centre
+    // and is tangent to the vertical shaft's right edge and the
+    // horizontal shaft's bottom edge.
+    let (orx, ory) = (0.5 * sx, 0.5 * sy);
+    let (irx, iry) = ((0.5 - th).max(0.01) * sx, (0.5 - th).max(0.01) * sy);
+    let (bcx, bcy) = (orx, shaft_b + iry);
+    let mut p = poly(&[(0.0, 1.0), (0.0, bcy)]);
+    p = join(p, arc(bcx, bcy, orx, ory, -std::f32::consts::PI, -std::f32::consts::FRAC_PI_2, 20));
+    p.extend([(base_x, cy - th * sy / 2.0), (base_x, cy - hw * sy), (1.0, cy), (base_x, cy + hw * sy), (base_x, shaft_b), (bcx, shaft_b)]);
+    p = join(p, arc(bcx, bcy, irx, iry, -std::f32::consts::FRAC_PI_2, -std::f32::consts::PI, 16));
+    p.push((th * sx, 1.0));
+    vec![p]
+}
+
+/// Curved arrow (right form; the others are mirrors/rotations of it): a
+/// band of thickness adj1 (0.25 ss) sweeping about 240 degrees around
+/// the left of the box from a tail cut at the upper right to a head at
+/// the lower right pointing right. Head width adj2 (0.5 ss), head
+/// length adj3 (0.25 ss); in a square box the head tip is (1, 0.74) and
+/// its base corners (0.75, 0.49) / (0.75, 0.99), where the sites sit.
+fn curved_arrow_subpaths(name: &str, adj: &[f64], aspect: f32) -> Vec<Poly> {
+    // The up/down forms rotate the right form, so their short-side
+    // factors come from the reciprocal aspect.
+    let aspect = if matches!(name, "curvedUpArrow" | "curvedDownArrow") && aspect.is_finite() && aspect > 0.0 { 1.0 / aspect } else { aspect };
+    let (sx, sy) = ss_factors(aspect);
+    let th = adj_at(adj, 0, 0.25).clamp(0.01, 0.9);
+    let aw = adj_at(adj, 1, 0.5).clamp(0.02, 0.98);
+    let ah = adj_at(adj, 2, 0.25).clamp(0.01, 0.49);
+    // Outer ellipse touches the left and top edges; its centre sits a
+    // quarter of adj1 above the middle (left site y = 0.4375). The
+    // drawn band is three quarters of adj1 thick, as Excel draws it
+    // (a full adj1 band reads as a fat crescent).
+    let cy = 0.5 - th * sy / 4.0;
+    let (orx, ory) = (0.5, cy);
+    let (irx, iry) = ((orx - 0.75 * th * sx).max(0.01), (ory - 0.75 * th * sy).max(0.01));
+    let tip = (1.0, 0.99008 - aw * sy / 2.0);
+    let base_x = 1.0 - ah * sx;
+    let (base_t, base_b) = ((base_x, tip.1 - aw * sy / 2.0), (base_x, tip.1 + aw * sy / 2.0));
+    let (a_tail, a_head) = (-50.0_f32.to_radians(), 70.0_f32.to_radians());
+    let mut p = arc(0.5, cy, orx, ory, a_tail, a_head - std::f32::consts::TAU, 56);
+    p.extend([base_b, tip, base_t]);
+    p = join(p, arc(0.5, cy, irx, iry, a_head - std::f32::consts::TAU, a_tail, 44));
+    let p = match name {
+        "curvedLeftArrow" => flip_x(&p),
+        // Rotate the right form a quarter turn anticlockwise: (x, y) ->
+        // (y, 1 - x), head tip (1, 0.74) -> (0.74, 0).
+        "curvedUpArrow" => map(&p, |(x, y)| (y, 1.0 - x)),
+        "curvedDownArrow" => flip_y(&map(&p, |(x, y)| (y, 1.0 - x))),
+        _ => p,
+    };
+    vec![p]
+}
+
+/// Circular arrow / left-right circular arrow: ring band 0.25 ss thick
+/// (outer radius 0.5, inner 0.25 in a square box) with a head at the
+/// right side pointing clockwise (base corners (0.98, 0.38) /
+/// (0.73, 0.38), tip (1, 0.5), where the sites sit). The single arrow's
+/// band runs the long way round to a tail cut at the lower right; the
+/// left-right form is two half bands with heads at right and left.
+fn circular_arrow_subpaths(name: &str, aspect: f32) -> Vec<Poly> {
+    let (sx, sy) = ss_factors(aspect);
+    let (orx, ory) = (0.5, 0.5);
+    let (irx, iry) = ((0.5 - 0.25 * sx).max(0.01), (0.5 - 0.25 * sy).max(0.01));
+    // Head base corners and tip, scaled from the square-box sites.
+    let head = [(1.0 - 0.02051 * sx, 0.5 - 0.12233 * sy), (1.0, 0.5), (1.0 - 0.27051 * sx, 0.5 - 0.12233 * sy)];
+    if name == "leftRightCircularArrow" {
+        let top = {
+            let mut p = arc(0.5, 0.5, orx, ory, -166.0_f32.to_radians(), -14.0_f32.to_radians(), 40);
+            p.extend(head);
+            join(p, arc(0.5, 0.5, irx, iry, -28.0_f32.to_radians(), -152.0_f32.to_radians(), 32))
+        };
+        let bottom = map(&top, |(x, y)| (1.0 - x, 1.0 - y));
+        return vec![top, bottom];
+    }
+    let mut p = arc(0.5, 0.5, orx, ory, 19.0_f32.to_radians(), -14.0_f32.to_radians() + std::f32::consts::TAU, 64);
+    p.extend(head);
+    p = join(p, arc(0.5, 0.5, irx, iry, -28.0_f32.to_radians() + std::f32::consts::TAU, 19.0_f32.to_radians(), 52));
+    vec![p]
+}
+
+/// Swoosh arrow: a slender sweeping band from the bottom-left tail
+/// (0, 1) to a head at the upper right, tip (1, 0.2), head corners
+/// (0.82, 0) and (0.88, 0.5), where the sites sit.
+fn swoosh_arrow_subpaths() -> Vec<Poly> {
+    let mut p = cubic((0.0, 1.0), (0.35, 0.98), (0.68, 0.72), (0.87558, 0.5), 24);
+    p.extend([(1.0, 0.2), (0.81925, 0.0)]);
+    p = join(p, cubic((0.81925, 0.0), (0.55, 0.12), (0.22, 0.50), (0.0, 0.85), 24));
+    vec![p]
+}
+
 /// Closed subpaths (unit box) for preset `name`; `None` when unknown (the
 /// caller draws a bounding-box placeholder). Holes are extra subpaths and
 /// fill even-odd. `adj` holds adjustment fractions (DrawingML `gd` values
@@ -414,16 +641,8 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
                 hairline((1.0 - d, d), (1.0 - d, 1.0)),
             ])
         }
-        "can" | "flowChartMagneticDrum" => {
-            let ry = a(0, 0.25).clamp(0.02, 0.49) / 2.0;
-            let mut p = arc(0.5, ry, 0.5, ry, std::f32::consts::PI, std::f32::consts::TAU, 24);
-            p.push((1.0, 1.0 - ry));
-            p = join(p, arc(0.5, 1.0 - ry, 0.5, ry, 0.0, std::f32::consts::PI, 24));
-            let top = arc(0.5, ry, 0.5, ry, 0.0, std::f32::consts::PI, 24);
-            let mut sliver = top.clone();
-            sliver.extend(top.iter().rev().map(|&(x, y)| (x, y + 0.0012)));
-            Some(vec![p, sliver])
-        }
+        "can" => Some(can_subpaths(adj, 1.0, 0.25)),
+        "flowChartMagneticDrum" => Some(drum_subpaths(adj, 1.0)),
         "arc" => {
             let t = 0.25;
             let mut p = arc(0.5, 0.5, 0.5, 0.5, -std::f32::consts::FRAC_PI_2, std::f32::consts::PI, 36);
@@ -464,20 +683,7 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             one(join(p, arc(0.0, 0.0, r, r, std::f32::consts::FRAC_PI_2, 0.0, 10)))
         }
         "funnel" => one(poly(&[(0.0, 0.0), (1.0, 0.0), (0.62, 0.55), (0.62, 1.0), (0.38, 1.0), (0.38, 0.55)])),
-        "gear6" | "gear9" => {
-            let n = if name == "gear6" { 6 } else { 9 };
-            let mut p = Vec::new();
-            for i in 0..n {
-                // Teeth are centred at -90deg + i*step, where the
-                // connection sites sit on the tooth tips.
-                let w = std::f32::consts::TAU / n as f32;
-                let a0 = -std::f32::consts::FRAC_PI_2 - 0.46 * w + i as f32 * w;
-                for (da, r) in [(0.0, 0.35), (0.18 * w, 0.35), (0.30 * w, 0.5), (0.62 * w, 0.5), (0.74 * w, 0.35)] {
-                    p.push((0.5 + r * (a0 + da).cos(), 0.5 + r * (a0 + da).sin()));
-                }
-            }
-            Some(vec![p, ellipse(0.5, 0.5, 0.18, 0.18)])
-        }
+        "gear6" | "gear9" => Some(gear_subpaths(name, adj)),
         "round1Rect" | "round2SameRect" | "round2DiagRect" | "snip1Rect" | "snip2SameRect" | "snip2DiagRect" | "snipRoundRect" => {
             let r = a(0, 0.16667).clamp(0.0, 0.5);
             let round = |cx: f32, cy: f32, a0: f32| arc(cx, cy, r, r, a0, a0 + std::f32::consts::FRAC_PI_2, 8);
@@ -573,20 +779,14 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
         }
         "flowChartExtract" => one(poly(&[(0.5, 0.0), (1.0, 1.0), (0.0, 1.0)])),
         "flowChartMerge" => one(poly(&[(0.0, 0.0), (1.0, 0.0), (0.5, 1.0)])),
-        "flowChartOnlineStorage" => {
-            let mut p = poly(&[(0.0, 0.0), (0.82, 0.0)]);
-            p = join(p, arc(0.82, 0.5, 0.18, 0.5, -std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2, 20));
-            p.push((0.0, 1.0));
-            p = join(p, arc(0.18, 0.5, 0.18, 0.5, std::f32::consts::FRAC_PI_2, 1.5 * std::f32::consts::PI, 20));
-            one(p)
-        }
+        "flowChartOnlineStorage" => Some(online_storage_subpaths()),
         "flowChartDelay" => {
             let mut p = poly(&[(0.0, 0.0), (0.5, 0.0)]);
             p = join(p, arc(0.5, 0.5, 0.5, 0.5, -std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2, 24));
             p.push((0.0, 1.0));
             one(p)
         }
-        "flowChartMagneticDisk" => preset_subpaths("can", adj),
+        "flowChartMagneticDisk" => Some(can_subpaths(adj, 1.0, 1.0 / 3.0)),
         "flowChartDisplay" => {
             let mut p = poly(&[(0.18, 0.0), (0.72, 0.0)]);
             p = join(p, arc(0.72, 0.5, 0.28, 0.5, -std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2, 24));
@@ -615,37 +815,7 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             ]))
         }
         "upDownArrow" => one(transpose(&preset_subpaths("leftRightArrow", &[])?.into_iter().next()?)),
-        "quadArrow" => {
-            // Head length / head half-width / shaft half-width (adj
-            // defaults 0.225 each in the spec, drawn a touch bolder).
-            let (hl, hw, sw) = (0.26, 0.21, 0.12);
-            let (c, l, r) = (0.5, 0.5 - sw, 0.5 + sw);
-            one(poly(&[
-                (c, 0.0),
-                (c + hw, hl),
-                (r, hl),
-                (r, l),
-                (1.0 - hl, l),
-                (1.0 - hl, c - hw),
-                (1.0, c),
-                (1.0 - hl, c + hw),
-                (1.0 - hl, r),
-                (r, r),
-                (r, 1.0 - hl),
-                (c + hw, 1.0 - hl),
-                (c, 1.0),
-                (c - hw, 1.0 - hl),
-                (l, 1.0 - hl),
-                (l, r),
-                (hl, r),
-                (hl, c + hw),
-                (0.0, c),
-                (hl, c - hw),
-                (l, l),
-                (l, hl),
-                (c - hw, hl),
-            ]))
-        }
+        "quadArrow" => Some(quad_arrow_subpaths(adj, 1.0)),
         "chevron" => {
             let h = a(0, 0.5);
             one(poly(&[(0.0, 0.0), (1.0 - h * 0.5, 0.0), (1.0, 0.5), (1.0 - h * 0.5, 1.0), (0.0, 1.0), (h * 0.5, 0.5)]))
@@ -663,31 +833,7 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
                 body,
             ])
         }
-        "bentArrow" => {
-            // Curved 90-degree bend (bentUpArrow is the sharp one):
-            // horizontal shaft along the bottom, quarter-arc inner and
-            // outer corners, head pointing up at the right.
-            let mut p = poly(&[(0.0, 0.75), (0.5, 0.75)]);
-            p = join(p, arc(0.5, 0.625, 0.125, 0.125, std::f32::consts::FRAC_PI_2, 0.0, 12));
-            p.extend(poly(&[(0.625, 0.375), (0.5, 0.375), (0.75, 0.0), (1.0, 0.375), (0.875, 0.375), (0.875, 0.75)]));
-            p = join(p, arc(0.75, 0.75, 0.125, 0.125, 0.0, std::f32::consts::FRAC_PI_2, 12));
-            p.extend(poly(&[(0.0, 1.0)]));
-            one(p)
-        }
-        "bentUpArrow" => {
-            // Sharp 90-degree bend, head pointing up at the right.
-            one(poly(&[
-                (0.0, 1.0),
-                (0.0, 0.75),
-                (0.625, 0.75),
-                (0.625, 0.375),
-                (0.5, 0.375),
-                (0.75, 0.0),
-                (1.0, 0.375),
-                (0.875, 0.375),
-                (0.875, 1.0),
-            ]))
-        }
+        "bentArrow" | "bentUpArrow" => Some(bent_arrow_subpaths(name, adj, 1.0)),
         "uturnArrow" => {
             // Down-pointing head on the left leg, U over the top, plain
             // right leg.
@@ -698,49 +844,9 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
             p.extend(poly(&[(0.14, 0.72), (0.02, 0.72)]));
             one(p)
         }
-        "curvedRightArrow" | "curvedLeftArrow" | "curvedUpArrow" | "curvedDownArrow" => {
-            // Thick arc band from the lower left, head at the upper
-            // right pointing right; other directions are flips of it.
-            let (cx, cy) = (0.47, 0.58);
-            let (a0, a1) = (2.35_f32, 5.15_f32);
-            let mut p = arc(cx, cy, 0.47, 0.47, a0, a1, 36);
-            p.extend(poly(&[(1.0, 0.22), (0.60, 0.52)]));
-            p = join(p, arc(cx, cy, 0.25, 0.25, a1, a0, 28));
-            let p = match name {
-                "curvedLeftArrow" => flip_x(&p),
-                "curvedUpArrow" => transpose(&flip_x(&p)),
-                "curvedDownArrow" => transpose(&p),
-                _ => p,
-            };
-            one(p)
-        }
-        "circularArrow" | "leftRightCircularArrow" => {
-            if name == "leftRightCircularArrow" {
-                // Two half bands: top head pointing right, bottom head
-                // pointing left, no overlap.
-                let top = {
-                    let mut p = arc(0.5, 0.5, 0.5, 0.5, std::f32::consts::PI, std::f32::consts::TAU - 0.5, 32);
-                    p.extend(poly(&[(1.0, 0.52), (0.66, 0.40)]));
-                    join(p, arc(0.5, 0.5, 0.24, 0.24, -0.38, -std::f32::consts::PI, 24))
-                };
-                let bottom = flip_x(&flip_y(&top));
-                return Some(vec![top, bottom]);
-            }
-            // Ring band with a gap at the upper right; the head sits at
-            // the top end, pointing clockwise.
-            let a_end = -1.35_f32; // -77 degrees
-            let a_gap = 0.35_f32; // 20 degrees
-            let mut p = arc(0.5, 0.5, 0.5, 0.5, a_end, a_gap - std::f32::consts::TAU, 48);
-            p = join(p, arc(0.5, 0.5, 0.24, 0.24, a_gap, a_end + std::f32::consts::TAU, 40));
-            p.push((1.0, 0.20));
-            one(p)
-        }
-        "swooshArrow" => {
-            let mut p = cubic((0.0, 1.0), (0.42, 0.92), (0.68, 0.55), (0.80, 0.32), 20);
-            p.extend(poly(&[(1.0, 0.0), (0.60, 0.02)]));
-            p = join(p, cubic((0.60, 0.02), (0.52, 0.40), (0.32, 0.68), (0.0, 0.78), 20));
-            one(p)
-        }
+        "curvedRightArrow" | "curvedLeftArrow" | "curvedUpArrow" | "curvedDownArrow" => Some(curved_arrow_subpaths(name, adj, 1.0)),
+        "circularArrow" | "leftRightCircularArrow" => Some(circular_arrow_subpaths(name, 1.0)),
+        "swooshArrow" => Some(swoosh_arrow_subpaths()),
         // ---- Stars and banners ----
         "star4" => one(star(4, 0.25, 0.0)),
         "star5" => one(star(5, 0.382, 0.0)),
@@ -864,6 +970,24 @@ pub fn preset_subpaths(name: &str, adj: &[f64]) -> Option<Vec<Poly>> {
         | "accentBorderCallout2"
         | "accentBorderCallout3" => callout_subpaths(name, adj),
         _ => None,
+    }
+}
+
+/// [`preset_subpaths`] for a box of aspect `width / height`. Presets
+/// whose guides size parts from the short side (`ss`) — the quad, bent,
+/// curved and circular arrows and the cylinders — keep those parts'
+/// proportions when the box is stretched, as Excel draws them; the rest
+/// stretch with the box.
+pub fn preset_subpaths_aspect(name: &str, adj: &[f64], aspect: f32) -> Option<Vec<Poly>> {
+    match name {
+        "can" => Some(can_subpaths(adj, aspect, 0.25)),
+        "flowChartMagneticDisk" => Some(can_subpaths(adj, aspect, 1.0 / 3.0)),
+        "flowChartMagneticDrum" => Some(drum_subpaths(adj, aspect)),
+        "quadArrow" => Some(quad_arrow_subpaths(adj, aspect)),
+        "bentArrow" | "bentUpArrow" => Some(bent_arrow_subpaths(name, adj, aspect)),
+        "curvedRightArrow" | "curvedLeftArrow" | "curvedUpArrow" | "curvedDownArrow" => Some(curved_arrow_subpaths(name, adj, aspect)),
+        "circularArrow" | "leftRightCircularArrow" => Some(circular_arrow_subpaths(name, aspect)),
+        _ => preset_subpaths(name, adj),
     }
 }
 
@@ -3231,6 +3355,121 @@ mod tests {
             let subs = preset_subpaths(name, &[]).unwrap();
             assert!(!subpaths_contain(&subs, (0.5, 0.5)), "{name} centre filled");
         }
+    }
+
+    #[test]
+    fn audited_arrow_and_storage_geometry_matches_excel() {
+        // Shapes Toyohide compared against Excel 2027-01-02: curved and
+        // bent arrows, quad arrow, circular/swoosh arrows, stored data,
+        // magnetic disk/drum, can and gears.
+        let area = |p: &[Pt]| (0..p.len()).map(|i| p[i].0 * p[(i + 1) % p.len()].1 - p[(i + 1) % p.len()].0 * p[i].1).sum::<f32>().abs() / 2.0;
+        let names = [
+            "can",
+            "flowChartMagneticDisk",
+            "flowChartMagneticDrum",
+            "flowChartOnlineStorage",
+            "gear6",
+            "gear9",
+            "quadArrow",
+            "bentArrow",
+            "bentUpArrow",
+            "curvedRightArrow",
+            "curvedLeftArrow",
+            "curvedUpArrow",
+            "curvedDownArrow",
+            "circularArrow",
+            "leftRightCircularArrow",
+            "swooshArrow",
+        ];
+        for name in names {
+            for aspect in [1.0, 2.0, 0.5] {
+                let subs = preset_subpaths_aspect(name, &[], aspect).unwrap();
+                assert!(
+                    subs.iter().flatten().all(|q| (-0.001..=1.001).contains(&q.0) && (-0.001..=1.001).contains(&q.1)),
+                    "{name} aspect {aspect} outside unit box"
+                );
+                // Triangulated fill area equals the outline area (line
+                // slivers excluded): no white holes, no spill, at any
+                // aspect. This is the quadArrow diamond-with-holes check.
+                let (pts, tris) = triangulate_subpaths(&subs);
+                let tri_area: f32 = tris.iter().map(|t| area(&[pts[t[0]], pts[t[1]], pts[t[2]]])).sum();
+                let poly_area: f32 = subs.iter().filter(|s| !is_line_subpath(s)).map(|s| area(s)).sum();
+                assert!((tri_area - poly_area).abs() < 0.005, "{name} aspect {aspect}: fill {tri_area:.4} vs outline {poly_area:.4}");
+            }
+            // Connection sites lie on the drawn outline, except the
+            // spec's guide sites that sit on a centreline or at a guide
+            // corner (curved-arrow tail, circular-arrow band
+            // centreline): those keep their spec
+            // position because the index is what interchange stores.
+            let subs = preset_subpaths(name, &[]).unwrap();
+            let dist_to_outline = |q: Pt| {
+                let mut best = f32::INFINITY;
+                for s in &subs {
+                    for i in 0..s.len() {
+                        let (a, b) = (s[i], s[(i + 1) % s.len()]);
+                        let d = (b.0 - a.0, b.1 - a.1);
+                        let l2 = d.0 * d.0 + d.1 * d.1;
+                        let t = if l2 == 0.0 { 0.0 } else { (((q.0 - a.0) * d.0 + (q.1 - a.1) * d.1) / l2).clamp(0.0, 1.0) };
+                        best = best.min(((q.0 - a.0 - d.0 * t).powi(2) + (q.1 - a.1 - d.1 * t).powi(2)).sqrt());
+                    }
+                }
+                best
+            };
+            let guide_sites: &[usize] = match name {
+                "circularArrow" => &[0, 2],
+                "leftRightCircularArrow" => &[0, 3],
+                "curvedRightArrow" => &[4],
+                "curvedLeftArrow" => &[0],
+                "curvedUpArrow" => &[2],
+                "curvedDownArrow" => &[1],
+                _ => &[],
+            };
+            for (i, site) in connection_sites_for(name, &[]).iter().enumerate() {
+                if guide_sites.contains(&i) {
+                    continue;
+                }
+                assert!(dist_to_outline(site.pos) < 0.01, "{name} site {i} at {:?} off outline by {:.3}", site.pos, dist_to_outline(site.pos));
+            }
+        }
+        // Quad arrow: 24 vertices (the NW inner corner was missing,
+        // cutting that quadrant diagonally), spec proportions, and at
+        // aspect 2 the horizontal head length halves in width fraction
+        // (0.225 of the short side) while its height stays 0.225.
+        let quad = preset_subpaths("quadArrow", &[]).unwrap();
+        assert_eq!(quad[0].len(), 24);
+        assert!(subpaths_contain(&quad, (0.5, 0.5)) && subpaths_contain(&quad, (0.39, 0.39)));
+        assert!(!subpaths_contain(&quad, (0.25, 0.25)), "concave quadrant empty");
+        let wide = preset_subpaths_aspect("quadArrow", &[], 2.0).unwrap();
+        let head_base_x = wide[0].iter().map(|q| q.0).filter(|&x| x > 0.5 && x < 1.0).fold(0.0_f32, f32::max);
+        assert!((head_base_x - (1.0 - 0.225 / 2.0)).abs() < 0.001, "wide head base {head_base_x}");
+        // Gears are solid: one subpath, centre filled.
+        for name in ["gear6", "gear9"] {
+            let subs = preset_subpaths(name, &[]).unwrap();
+            assert_eq!(subs.len(), 1, "{name} has a hole subpath");
+            assert!(subpaths_contain(&subs, (0.5, 0.5)), "{name} centre empty");
+        }
+        // Stored data: left convex, right concave.
+        let stored = preset_subpaths("flowChartOnlineStorage", &[]).unwrap();
+        assert!(subpaths_contain(&stored, (0.05, 0.5)) && subpaths_contain(&stored, (0.85, 0.1)));
+        assert!(!subpaths_contain(&stored, (0.95, 0.5)), "right side must indent");
+        // Magnetic drum is a horizontal cylinder, disk a vertical can:
+        // the drum's left face bulges at mid-height only.
+        let drum = preset_subpaths("flowChartMagneticDrum", &[]).unwrap();
+        assert!(subpaths_contain(&drum, (0.02, 0.5)) && !subpaths_contain(&drum, (0.02, 0.05)));
+        let disk = preset_subpaths("flowChartMagneticDisk", &[]).unwrap();
+        assert!(subpaths_contain(&disk, (0.5, 0.05)) && !subpaths_contain(&disk, (0.05, 0.05)));
+        // Curved right arrow head at the lower right pointing right;
+        // bent-up head base at y = 0.25; swoosh tip at (1, 0.2).
+        let curved = preset_subpaths("curvedRightArrow", &[]).unwrap();
+        assert!(curved[0].iter().any(|q| (q.0 - 1.0).abs() < 0.001 && (q.1 - 0.74008).abs() < 0.001), "curved tip");
+        assert!(subpaths_contain(&curved, (0.05, 0.4375)), "band on the left");
+        assert!(!subpaths_contain(&curved, (0.5, 0.4375)), "band centre hollow");
+        let bent = preset_subpaths("bentArrow", &[]).unwrap();
+        assert!(bent[0].contains(&(1.0, 0.25)) && bent[0].contains(&(0.75, 0.0)), "bent head points right: {:?}", bent[0]);
+        let bent_up = preset_subpaths("bentUpArrow", &[]).unwrap();
+        assert!(bent_up[0].contains(&(0.5, 0.25)) && bent_up[0].contains(&(1.0, 0.25)), "bent-up head base: {:?}", bent_up[0]);
+        let swoosh = preset_subpaths("swooshArrow", &[]).unwrap();
+        assert!(swoosh[0].contains(&(1.0, 0.2)), "swoosh tip");
     }
 
     #[test]

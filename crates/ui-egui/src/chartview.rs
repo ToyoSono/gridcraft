@@ -404,7 +404,7 @@ fn paint_preset_or_connector(
         }
         return;
     }
-    match preset::preset_subpaths(&sp.format.preset, &sp.format.adj) {
+    match preset::preset_subpaths_aspect(&sp.format.preset, &sp.format.adj, r.width() / r.height().max(0.01)) {
         Some(subs) => {
             let to_screen = |q: (f32, f32)| pos2(r.left() + q.0 * r.width(), r.top() + q.1 * r.height());
             let (pts, tris) = preset::triangulate_subpaths(&subs);
@@ -1010,7 +1010,7 @@ pub fn hit(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(ObjRef, Re
                 (dx * dx + dy * dy).sqrt() * geo.z <= 6.0
             })
         } else if !s.format.preset.is_empty() {
-            match gridcraft_engine::model::preset::preset_subpaths(&s.format.preset, &s.format.adj) {
+            match gridcraft_engine::model::preset::preset_subpaths_aspect(&s.format.preset, &s.format.adj, r.width() / r.height().max(0.01)) {
                 Some(subs) if r.width() > 0.0 && r.height() > 0.0 => {
                     let u = ((q.x - r.left()) / r.width(), (q.y - r.top()) / r.height());
                     gridcraft_engine::model::preset::subpaths_contain(&subs, u) || r.expand(3.0).contains(q) && !s.text.is_empty()
