@@ -337,6 +337,16 @@ fn paint_preset_preview(p: &egui::Painter, r: egui::Rect, name: &str, color: egu
     // nothing may spill past the icon rect.
     // Defensive: a preview icon is never larger than its gallery cell.
     let r = egui::Rect::from_min_size(r.min, vec2(r.width().min(40.0), r.height().min(32.0)));
+    // Presets with a natural non-square size (left-right / up-down
+    // arrows) preview at that aspect, centred, not stretched to the
+    // icon rect where a square left-right arrow is a diamond.
+    let r = match preset::preset_default_size(name) {
+        Some((w, h)) => {
+            let scale = (r.width() / w).min(r.height() / h);
+            egui::Rect::from_center_size(r.center(), vec2(w * scale, h * scale))
+        }
+        None => r,
+    };
     if !r.intersects(p.clip_rect()) {
         return;
     }
