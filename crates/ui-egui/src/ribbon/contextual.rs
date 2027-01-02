@@ -199,6 +199,27 @@ pub(super) fn shape_format(app: &mut SheetApp, ui: &mut Ui) {
     if big_button(ui, Icon::Settings, "Format\nPane", "Format shape or picture pane", false).clicked() {
         app.grid.pane = Some("formatObject".into());
     }
+    if app.selected_objects.len() >= 2 {
+        let objects = app.selected_objects_json();
+        let al = big_button(ui, Icon::AlignLeft, "Align", "Align objects", true);
+        egui::Popup::menu(&al).show(|ui| {
+            menu_items(
+                app,
+                ui,
+                &[
+                    ("Align Left", "arrange.alignLeft", json!({"objects": objects})),
+                    ("Align Center", "arrange.alignCenter", json!({"objects": objects})),
+                    ("Align Right", "arrange.alignRight", json!({"objects": objects})),
+                    ("Align Top", "arrange.alignTop", json!({"objects": objects})),
+                    ("Align Middle", "arrange.alignMiddle", json!({"objects": objects})),
+                    ("Align Bottom", "arrange.alignBottom", json!({"objects": objects})),
+                    ("-", "", json!(null)),
+                    ("Distribute Horizontally", "arrange.distributeHorizontally", json!({"objects": objects})),
+                    ("Distribute Vertically", "arrange.distributeVertically", json!({"objects": objects})),
+                ],
+            );
+        });
+    }
     if app.selected_objects.len() >= 2 && big_button(ui, Icon::Shapes, "Group", "Group objects (Ctrl+G)", false).clicked() {
         match app.run("object.group", json!({"objects": app.selected_objects_json()})) {
             Ok(reply) => app.select_reply_objects(&reply),

@@ -27,6 +27,7 @@ pub use chart::{build_chart, chart_kind, recommend_charts, scatter_x_from_first,
 use chart::{chart_delete, chart_set, chart_switch, insert_chart};
 use cond_format::{add_cf, clear_cf, insert_icon, manage_cf};
 use links::{comment, delete_comment, insert_link, open_link, reply_comment, resolve_comment, show_note};
+pub(crate) use objects::transform_moved_connectors;
 use objects::{
     connector_set_end, connector_set_route, copy_external_objects, copy_objects, delete_object, duplicate_objects, format_objects, group_objects,
     insert_connector, insert_picture, insert_shape, insert_sparkline, move_object, paste_external_objects, paste_objects, set_anchor_mode,

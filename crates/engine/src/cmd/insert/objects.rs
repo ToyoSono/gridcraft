@@ -1286,7 +1286,7 @@ pub(super) fn delete_object(s: &mut Session, p: &Json) -> Result<Json> {
 /// `sync_connectors` then adapts the old topology to the moved endpoints.
 type AnchorBoxes = Vec<(u32, (f32, f32, f32, f32))>;
 
-fn transform_moved_connectors(sh: &mut crate::model::Sheet, moved: &[u32], before: &AnchorBoxes) {
+pub(crate) fn transform_moved_connectors(sh: &mut crate::model::Sheet, moved: &[u32], before: &AnchorBoxes) {
     for (id, old) in before {
         let Some(shape) = sh.shapes.iter().find(|x| x.id == *id && x.is_connector()) else { continue };
         let new = sh.anchor_box(&shape.anchor);
